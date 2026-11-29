@@ -26,12 +26,17 @@ export default function Dashboard() {
   // Quick add input
   const [quickTitle, setQuickTitle] = useState("");
 
+  // Admin user list for task assignment
+  const [userList, setUserList] = useState([]);
+  const [selectedAssigneeIds, setSelectedAssigneeIds] = useState([]);
+  const [adminStatusFilter, setAdminStatusFilter] = useState("all");
+
   // Create Task Modal
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [createForm, setCreateForm] = useState({
     title: "",
     description: "",
-    category: "Product",
+    category: "Operations",
     priority: "Medium",
     dueDate: new Date(Date.now() + 86400000).toISOString().split("T")[0],
     status: "Pending",
@@ -42,11 +47,12 @@ export default function Dashboard() {
   const [drawerForm, setDrawerForm] = useState({
     title: "",
     description: "",
-    category: "Product",
+    category: "Operations",
     priority: "Medium",
     dueDate: "",
     status: "Pending",
     notes: "",
+    assigneeId: "",
   });
 
   // Delete modal
@@ -66,6 +72,16 @@ export default function Dashboard() {
     }, 2500);
   };
 
+  const getInitials = (name) => {
+    if (!name) return "U";
+    return name
+      .split(" ")
+      .map((n) => n[0])
+      .join("")
+      .toUpperCase()
+      .slice(0, 2);
+  };
+
   // Convert DB tasks to Stitch format
   const mapFromDb = (dbTask) => {
     // Map status: todo -> Pending, in_progress -> In Progress, done -> Completed
@@ -83,27 +99,35 @@ export default function Dashboard() {
     const created = dbTask.createdAt ? dbTask.createdAt.split("T")[0] : "2026-11-26";
     const updated = dbTask.updatedAt ? dbTask.updatedAt.split("T")[0] : created;
 
-    // A task is admin-assigned if it was created by an admin (or by someone other than the current user)
+    const isAdminUser = user?.role === "admin";
+    // For admin: task is considered "assigned to others" if assignee is not the admin
+    // For regular user: task is admin-assigned if created by an admin
     const isAdminAssigned = Boolean(
       dbTask.isAdmin ||
       dbTask.assignedByAdmin ||
-      (dbTask.creatorRole === "admin" && dbTask.createdBy !== user?.id) ||
-      (dbTask.createdBy && user?.id && dbTask.createdBy !== user?.id)
+      (isAdminUser
+        ? (dbTask.assigneeId && dbTask.assigneeId !== user?.id)
+        : ((dbTask.creatorRole === "admin" && dbTask.createdBy !== user?.id) ||
+           (dbTask.createdBy && user?.id && dbTask.createdBy !== user?.id)))
     );
 
-    const assignerName = dbTask.creatorName || dbTask.assigneeName || "Marcus Chen";
+    const assignerName = dbTask.creatorName || (dbTask.createdBy === user?.id ? (user?.name || "Marcus Chen") : "Admin");
+    const assigneeName = dbTask.assigneeName || (dbTask.assigneeId === user?.id ? (user?.name || "You") : "Unassigned");
 
     return {
       id: dbTask.id,
       title: dbTask.title || "",
       description: dbTask.description || "",
-      category: dbTask.category || "Product",
+      category: dbTask.category || "Operations",
       priority: pr,
       dueDate: due,
       status: st,
       isAdmin: isAdminAssigned,
       assignedBy: assignerName,
       createdBy: dbTask.createdBy,
+      assigneeId: dbTask.assigneeId,
+      assigneeName: assigneeName,
+      assigneeEmail: dbTask.assigneeEmail || "",
       notes: dbTask.notes || "",
       createdAt: created,
       modifiedAt: updated,
@@ -126,7 +150,7 @@ export default function Dashboard() {
       status: dbStatus,
       priority: dbPriority,
       dueDate: stTask.dueDate || null,
-      assigneeId: user?.id || null,
+      assigneeId: stTask.assigneeId !== undefined ? stTask.assigneeId : (user?.id || null),
     };
   };
 
@@ -135,6 +159,15 @@ export default function Dashboard() {
       const res = await api.get("/api/tasks");
       const mapped = (res.tasks || []).map(mapFromDb);
       setTasks(mapped);
+
+      if (user?.role === "admin") {
+        try {
+          const uRes = await api.get("/api/users");
+          setUserList(uRes.users || []);
+        } catch (uErr) {
+          console.error("Failed to load users for assignment:", uErr);
+        }
+      }
     } catch (err) {
       setError(err.message || "Failed to load tasks");
     } finally {
@@ -328,6 +361,38 @@ export default function Dashboard() {
     e.preventDefault();
     if (!createForm.title.trim()) return;
 
+    const isAdminUser = user?.role === "admin";
+
+    // For Admin: Handle assignment to users
+    if (isAdminUser) {
+      if (selectedAssigneeIds.length === 0) {
+        showToast("Select at least one employee or assign to yourself");
+        return;
+      }
+
+      setCreateModalOpen(false);
+      showToast(`Assigning task to ${selectedAssigneeIds.length} recipient${selectedAssigneeIds.length > 1 ? "s" : ""}...`);
+
+      try {
+        await api.post("/api/tasks", {
+          title: createForm.title.trim(),
+          description: createForm.description.trim() || null,
+          category: createForm.category.trim() || "Operations",
+          priority: createForm.priority.toLowerCase(),
+          dueDate: createForm.dueDate || null,
+          status: createForm.status === "Completed" ? "done" : createForm.status === "In Progress" ? "in_progress" : "todo",
+          assigneeIds: selectedAssigneeIds,
+        });
+        showToast("Task assignment created successfully");
+        await loadData();
+      } catch (err) {
+        showToast("Failed to create assignment: " + err.message);
+        loadData();
+      }
+      return;
+    }
+
+    // For Regular User: Personal task creation
     const optimistic = {
       id: "temp-" + Date.now(),
       title: createForm.title.trim(),
@@ -337,6 +402,7 @@ export default function Dashboard() {
       dueDate: createForm.dueDate || TODAY,
       status: createForm.status,
       isAdmin: false,
+      assigneeId: user?.id,
       notes: "",
       createdAt: TODAY,
       modifiedAt: TODAY,
@@ -362,11 +428,12 @@ export default function Dashboard() {
     setDrawerForm({
       title: task.title,
       description: task.description || "",
-      category: task.category || "Product",
+      category: task.category || "Operations",
       priority: task.priority || "Medium",
       dueDate: task.dueDate || "",
       status: task.status || "Pending",
       notes: task.notes || "",
+      assigneeId: task.assigneeId || user?.id || "",
     });
     setOpenMenuId(null);
   };
@@ -379,15 +446,27 @@ export default function Dashboard() {
     e.preventDefault();
     if (!activeDrawerTask) return;
 
+    const isAdminUser = user?.role === "admin";
+    const canEditCore = isAdminUser || !activeDrawerTask.isAdmin;
+
+    const assignedUser = userList.find((u) => u.id === drawerForm.assigneeId);
+    const newAssigneeName = assignedUser
+      ? assignedUser.name
+      : drawerForm.assigneeId === user?.id
+      ? (user?.name || "You")
+      : activeDrawerTask.assigneeName;
+
     const updated = {
       ...activeDrawerTask,
-      ...(!activeDrawerTask.isAdmin
+      ...(canEditCore
         ? {
             title: drawerForm.title.trim(),
             description: drawerForm.description.trim(),
-            category: drawerForm.category.trim() || "General",
+            category: drawerForm.category.trim() || "Operations",
             priority: drawerForm.priority,
             dueDate: drawerForm.dueDate,
+            assigneeId: drawerForm.assigneeId || activeDrawerTask.assigneeId,
+            assigneeName: newAssigneeName,
           }
         : {}),
       status: drawerForm.status,
@@ -439,20 +518,72 @@ export default function Dashboard() {
     }
   };
 
-  // Calculations
+  // Role-aware Task Partitioning
+  const isAdminUser = user?.role === "admin";
+
+  // 1. "Assigned by Admin" list:
+  // For admin: all tasks the admin has assigned to other team members
+  // For user: tasks assigned to this user by an admin
+  const adminAssignedTasks = isAdminUser
+    ? tasks.filter((t) => t.assigneeId && t.assigneeId !== user?.id)
+    : tasks.filter((t) => t.isAdmin);
+
+  // 2. "My Tasks" list (Personal tasks only):
+  // For admin: ONLY personal tasks the admin assigned to himself
+  // For user: user's personal / self-assigned tasks
+  const personalTasks = isAdminUser
+    ? tasks.filter((t) => !t.assigneeId || t.assigneeId === user?.id)
+    : tasks.filter((t) => !t.isAdmin || t.createdBy === user?.id);
+
+  // Stats for Admin vs Normal user
+  const adminAssignedTotal = adminAssignedTasks.length;
+  const adminAssignedCompleted = adminAssignedTasks.filter((t) => t.status === "Completed").length;
+  const adminAssignedPending = adminAssignedTotal - adminAssignedCompleted;
+  const adminAssignedOverdue = adminAssignedTasks.filter((t) => isOverdue(t)).length;
+  const adminCompletionRate = adminAssignedTotal
+    ? Math.round((adminAssignedCompleted / adminAssignedTotal) * 100)
+    : 0;
+
+  // General Calculations
   const total = tasks.length;
   const completed = tasks.filter((t) => t.status === "Completed").length;
   const overdue = tasks.filter((t) => isOverdue(t)).length;
   const pending = tasks.filter((t) => getDisplayStatus(t) === "Pending").length;
   const inProgress = tasks.filter((t) => getDisplayStatus(t) === "In Progress").length;
   const postponed = tasks.filter((t) => getDisplayStatus(t) === "Postponed").length;
-  const adminTasksCount = tasks.filter((t) => t.isAdmin).length;
-  const myTasksCount = tasks.length;
+  const adminTasksCount = adminAssignedTasks.length;
+  const myTasksCount = personalTasks.length;
 
-  const adminTasks = tasks.filter((t) => t.isAdmin);
+  const adminTasks = adminAssignedTasks;
 
-  // Filter My Tasks — includes all user tasks including admin-assigned ones
-  let filteredMyTasks = [...tasks];
+  // Filter Assigned by Admin list
+  let filteredAdminTasks = [...adminAssignedTasks];
+  if (adminStatusFilter !== "all") {
+    filteredAdminTasks = filteredAdminTasks.filter((t) => getDisplayStatus(t) === adminStatusFilter);
+  }
+  if (searchQuery.trim()) {
+    const q = searchQuery.toLowerCase();
+    filteredAdminTasks = filteredAdminTasks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        (t.assigneeName && t.assigneeName.toLowerCase().includes(q))
+    );
+  }
+
+  // Helper for Admin Employee Overview
+  const getEmployeeStats = (empId) => {
+    const empTasks = adminAssignedTasks.filter((t) => t.assigneeId === empId);
+    const assigned = empTasks.length;
+    const completedCount = empTasks.filter((t) => t.status === "Completed").length;
+    const overdueCount = empTasks.filter((t) => isOverdue(t)).length;
+    const pendingCount = assigned - completedCount;
+    const rate = assigned ? Math.round((completedCount / assigned) * 100) : 0;
+    return { assigned, completed: completedCount, pending: pendingCount, overdue: overdueCount, rate };
+  };
+
+  // Filter My Tasks — strictly personal tasks for admin
+  let filteredMyTasks = [...personalTasks];
   if (searchQuery.trim()) {
     const q = searchQuery.toLowerCase();
     filteredMyTasks = filteredMyTasks.filter(
@@ -523,14 +654,21 @@ export default function Dashboard() {
             {/* Brand Logo */}
             <div className="flex items-center justify-between px-gutter-sm">
               <div className="flex items-center gap-gutter-md">
-                <div className="w-8 h-8 rounded bg-primary flex items-center justify-center text-on-primary">
+                <div className={`w-8 h-8 rounded ${isAdminUser ? "bg-admin-indigo" : "bg-primary"} flex items-center justify-center text-on-primary`}>
                   <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                    check_circle
+                    {isAdminUser ? "admin_panel_settings" : "check_circle"}
                   </span>
                 </div>
-                <span data-design-text-token="title-md" className="font-title text-title-md text-light-on-surface tracking-tight">
-                  TaskManager
-                </span>
+                <div className="flex items-center gap-gutter-xs">
+                  <span data-design-text-token="title-md" className="font-title text-title-md text-light-on-surface tracking-tight">
+                    Clarity
+                  </span>
+                  {isAdminUser && (
+                    <span className="px-1.5 py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-label-sm font-semibold">
+                      ADMIN
+                    </span>
+                  )}
+                </div>
               </div>
               <button
                 type="button"
@@ -544,145 +682,182 @@ export default function Dashboard() {
               </button>
             </div>
 
-            {/* Primary Navigation */}
-            <nav aria-label="Main menu">
-              <ul className="flex flex-col gap-gutter-xs">
-                <li>
-                  <a
-                    href="#dashboard"
-                    onClick={() => {
-                      scrollToSection("dashboard-top");
-                      setMobileSidebarOpen(false);
-                    }}
-                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded bg-primary-tint text-primary-text transition-colors duration-state-change ease-state-change"
-                  >
-                    <span className="flex items-center gap-gutter-md min-w-0">
-                      <span className="material-symbols-outlined text-[18px] text-apple-blue flex-shrink-0" aria-hidden="true">
-                        dashboard
+            {/* Navigation */}
+            <nav aria-label="Main menu" className="flex flex-col gap-gutter-lg">
+              {/* Overview Group */}
+              <div className="flex flex-col gap-gutter-xs">
+                <span className="px-gutter-md font-label text-label-sm text-light-on-surface-subtle uppercase tracking-wider">
+                  Overview
+                </span>
+                <ul className="flex flex-col gap-gutter-xs">
+                  <li>
+                    <a
+                      href="#dashboard"
+                      onClick={() => {
+                        scrollToSection("dashboard-top");
+                        setMobileSidebarOpen(false);
+                      }}
+                      className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded bg-primary-tint text-primary-text transition-colors duration-state-change ease-state-change"
+                    >
+                      <span className="flex items-center gap-gutter-md min-w-0">
+                        <span className="material-symbols-outlined text-[18px] text-apple-blue flex-shrink-0" aria-hidden="true">
+                          dashboard
+                        </span>
+                        <span className="font-label text-label-lg truncate">Dashboard</span>
                       </span>
-                      <span className="font-label text-label-lg truncate">Dashboard</span>
-                    </span>
-                  </a>
-                </li>
-                <li>
-                  <a
-                    href="#all-tasks"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      setStatusFilter("all");
-                      scrollToSection("my-tasks-section");
-                      setMobileSidebarOpen(false);
-                    }}
-                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
-                  >
-                    <span className="flex items-center gap-gutter-md min-w-0">
-                      <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
-                        format_list_bulleted
+                    </a>
+                  </li>
+                </ul>
+              </div>
+
+              {/* Task Management Group */}
+              <div className="flex flex-col gap-gutter-xs">
+                <span className="px-gutter-md font-label text-label-sm text-light-on-surface-subtle uppercase tracking-wider">
+                  Task Management
+                </span>
+                <ul className="flex flex-col gap-gutter-xs">
+                  <li>
+                    <a
+                      href="#admin-assigned"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        scrollToSection("admin-assigned-section");
+                        setMobileSidebarOpen(false);
+                      }}
+                      className="flex items-center justify-between gap-gutter-sm px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
+                    >
+                      <span className="flex items-center gap-gutter-md min-w-0">
+                        <span className="material-symbols-outlined text-[18px] text-admin-indigo flex-shrink-0" aria-hidden="true">
+                          assignment_ind
+                        </span>
+                        <span className="font-label text-label-lg truncate">
+                          {isAdminUser ? "Assigned Tasks" : "Admin Assigned"}
+                        </span>
                       </span>
-                      <span className="font-label text-label-lg truncate">All Tasks</span>
-                    </span>
-                    <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums flex-shrink-0">
-                      {total}
-                    </span>
-                  </a>
-                </li>
-                <li>
-                  <a
-                    href="#my-tasks"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      filterByNav("my-tasks");
-                      setMobileSidebarOpen(false);
-                    }}
-                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
-                  >
-                    <span className="flex items-center gap-gutter-md min-w-0">
-                      <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
-                        task_alt
+                      <span className="font-label text-label-md text-admin-text bg-admin-tint px-gutter-sm py-0.5 rounded-sm tabular-nums flex-shrink-0">
+                        {adminTasksCount}
                       </span>
-                      <span className="font-label text-label-lg truncate">My Tasks</span>
-                    </span>
-                    <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums flex-shrink-0">
-                      {myTasksCount}
-                    </span>
-                  </a>
-                </li>
-                <li>
-                  <a
-                    href="#admin-assigned"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      scrollToSection("admin-assigned-section");
-                      setMobileSidebarOpen(false);
-                    }}
-                    className="flex items-center justify-between gap-gutter-sm px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
-                  >
-                    <span className="flex items-center gap-gutter-md min-w-0">
-                      <span className="material-symbols-outlined text-[18px] text-admin-indigo flex-shrink-0" aria-hidden="true">
-                        admin_panel_settings
+                    </a>
+                  </li>
+                  {isAdminUser && (
+                    <li>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedAssigneeIds([]);
+                          setCreateModalOpen(true);
+                          setMobileSidebarOpen(false);
+                        }}
+                        className="w-full flex items-center gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change text-left"
+                      >
+                        <span className="material-symbols-outlined text-[18px] text-admin-indigo flex-shrink-0" aria-hidden="true">
+                          add_task
+                        </span>
+                        <span className="font-label text-label-lg truncate">Create Assignment</span>
+                      </button>
+                    </li>
+                  )}
+                  <li>
+                    <a
+                      href="#my-tasks"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        filterByNav("my-tasks");
+                        setMobileSidebarOpen(false);
+                      }}
+                      className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
+                    >
+                      <span className="flex items-center gap-gutter-md min-w-0">
+                        <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
+                          task_alt
+                        </span>
+                        <span className="font-label text-label-lg truncate">My Tasks</span>
                       </span>
-                      <span className="font-label text-label-lg truncate">Admin Assigned</span>
-                    </span>
-                    <span className="font-label text-label-md text-admin-text bg-admin-tint px-gutter-sm py-0.5 rounded-sm tabular-nums flex-shrink-0">
-                      {adminTasksCount}
-                    </span>
-                  </a>
-                </li>
-                <li>
-                  <a
-                    href="#completed"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      filterByNav("Completed");
-                      setMobileSidebarOpen(false);
-                    }}
-                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
-                  >
-                    <span className="flex items-center gap-gutter-md min-w-0">
-                      <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
-                        done_all
+                      <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums flex-shrink-0">
+                        {myTasksCount}
                       </span>
-                      <span className="font-label text-label-lg truncate">Completed</span>
-                    </span>
-                  </a>
-                </li>
-                <li>
-                  <a
-                    href="#postponed"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      filterByNav("Postponed");
-                      setMobileSidebarOpen(false);
-                    }}
-                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
-                  >
-                    <span className="flex items-center gap-gutter-md min-w-0">
-                      <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
-                        schedule
+                    </a>
+                  </li>
+                  <li>
+                    <a
+                      href="#completed"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        if (isAdminUser) {
+                          setAdminStatusFilter("Completed");
+                          scrollToSection("admin-assigned-section");
+                        } else {
+                          filterByNav("Completed");
+                        }
+                        setMobileSidebarOpen(false);
+                      }}
+                      className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
+                    >
+                      <span className="flex items-center gap-gutter-md min-w-0">
+                        <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
+                          done_all
+                        </span>
+                        <span className="font-label text-label-lg truncate">Completed Tasks</span>
                       </span>
-                      <span className="font-label text-label-lg truncate">Postponed</span>
-                    </span>
-                  </a>
-                </li>
-                <li>
-                  <a
-                    href="#categories"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      scrollToSection("distribution-section");
-                      setMobileSidebarOpen(false);
-                    }}
-                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
-                  >
-                    <span className="flex items-center gap-gutter-md min-w-0">
-                      <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
-                        folder_open
-                      </span>
-                      <span className="font-label text-label-lg truncate">Categories</span>
-                    </span>
-                  </a>
-                </li>
-              </ul>
+                    </a>
+                  </li>
+                  {isAdminUser && adminAssignedOverdue > 0 && (
+                    <li>
+                      <a
+                        href="#overdue"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          setAdminStatusFilter("Overdue");
+                          scrollToSection("admin-assigned-section");
+                          setMobileSidebarOpen(false);
+                        }}
+                        className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-error-text hover:bg-error-bg transition-colors duration-state-change ease-state-change"
+                      >
+                        <span className="flex items-center gap-gutter-md min-w-0">
+                          <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
+                            event_busy
+                          </span>
+                          <span className="font-label text-label-lg truncate">Overdue Tasks</span>
+                        </span>
+                        <span className="font-label text-label-md text-error-text bg-error-bg px-gutter-sm py-0.5 rounded-sm tabular-nums flex-shrink-0">
+                          {adminAssignedOverdue}
+                        </span>
+                      </a>
+                    </li>
+                  )}
+                </ul>
+              </div>
+
+              {/* People Management Group for Admin */}
+              {isAdminUser && (
+                <div className="flex flex-col gap-gutter-xs">
+                  <span className="px-gutter-md font-label text-label-sm text-light-on-surface-subtle uppercase tracking-wider">
+                    People Management
+                  </span>
+                  <ul className="flex flex-col gap-gutter-xs">
+                    <li>
+                      <a
+                        href="/users"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          navigate("/users");
+                        }}
+                        className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
+                      >
+                        <span className="flex items-center gap-gutter-md min-w-0">
+                          <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
+                            group
+                          </span>
+                          <span className="font-label text-label-lg truncate">Employees</span>
+                        </span>
+                        <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums flex-shrink-0">
+                          {userList.length}
+                        </span>
+                      </a>
+                    </li>
+                  </ul>
+                </div>
+              )}
             </nav>
           </div>
 
@@ -737,7 +912,9 @@ export default function Dashboard() {
                   </span>
                 </button>
                 <div className="flex items-baseline gap-gutter-md min-w-0">
-                  <h1 className="font-title text-title-md text-light-on-surface">Dashboard</h1>
+                  <h1 className="font-title text-title-md text-light-on-surface">
+                    {isAdminUser ? "Admin Dashboard" : "Dashboard"}
+                  </h1>
                   <span className="hidden sm:inline text-border-strong">/</span>
                   <span className="hidden sm:inline font-body text-body-sm text-light-on-surface-subtle tabular-nums">
                     {headerDateFormatted}
@@ -747,7 +924,7 @@ export default function Dashboard() {
 
               <div className="flex items-center gap-gutter-md">
                 {/* Global Search */}
-                <div className="relative hidden md:block w-64">
+                <div className="relative hidden md:block w-72">
                   <span
                     className="material-symbols-outlined text-[18px] text-light-on-surface-subtle absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                     aria-hidden="true"
@@ -756,23 +933,30 @@ export default function Dashboard() {
                   </span>
                   <input
                     type="search"
-                    placeholder="Search tasks..."
+                    placeholder={isAdminUser ? "Search employees or assignments..." : "Search tasks..."}
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     className="w-full pl-9 pr-3 py-1.5 rounded bg-light-surface-card border border-border-subtle font-body text-body-sm text-light-on-surface placeholder:text-light-on-surface-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
                   />
                 </div>
 
-                {/* Prominent + New Task Button */}
+                {/* Prominent + Assign Task / New Task Button */}
                 <button
                   type="button"
-                  onClick={() => setCreateModalOpen(true)}
+                  onClick={() => {
+                    if (isAdminUser) {
+                      setSelectedAssigneeIds([]);
+                    }
+                    setCreateModalOpen(true);
+                  }}
                   className="inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary hover:bg-primary-text transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue focus-visible:ring-offset-2"
                 >
                   <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                    add
+                    {isAdminUser ? "assignment_add" : "add"}
                   </span>
-                  <span className="font-label text-label-lg whitespace-nowrap">New Task</span>
+                  <span className="font-label text-label-lg whitespace-nowrap">
+                    {isAdminUser ? "Assign Task" : "New Task"}
+                  </span>
                 </button>
               </div>
             </div>
@@ -784,189 +968,463 @@ export default function Dashboard() {
               {/* A. Welcome Section */}
               <section aria-label="Welcome overview" className="flex flex-col sm:flex-row sm:items-end justify-between gap-gutter-lg">
                 <div className="flex flex-col gap-gutter-xs">
-                  <p className="font-label text-label-md text-light-on-surface-subtle uppercase tracking-wider tabular-nums">
-                    {fullDateFormatted}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-gutter-sm">
+                    <p className="font-label text-label-md text-light-on-surface-subtle uppercase tracking-wider tabular-nums">
+                      {fullDateFormatted}
+                    </p>
+                    {isAdminUser && (
+                      <span className="inline-flex items-center gap-1 px-gutter-sm py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-label-sm font-semibold">
+                        <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                          verified_user
+                        </span>
+                        ADMIN-ASSIGNED SCOPE ONLY
+                      </span>
+                    )}
+                  </div>
                   <h2 className="font-headline text-headline-lg text-light-on-surface text-balance">
-                    Good morning, {user?.name?.split(" ")[0] || "Elena"}
+                    Good morning, {user?.name?.split(" ")[0] || "Marcus"}
                   </h2>
                   <p className="font-body text-body-md text-light-on-surface-subtle text-pretty">
-                    Here's your productivity overview for today.
+                    {isAdminUser
+                      ? "Here's an overview of your team's tasks and progress. Personal employee tasks remain private."
+                      : "Here's your productivity overview for today."}
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setCreateModalOpen(true)}
+                  onClick={() => {
+                    if (isAdminUser) {
+                      setSelectedAssigneeIds([]);
+                    }
+                    setCreateModalOpen(true);
+                  }}
                   className="self-start sm:self-auto inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-sm rounded bg-light-surface-card text-light-on-surface border border-border-subtle hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue"
                 >
-                  <span className="material-symbols-outlined text-[18px] text-apple-blue" aria-hidden="true">
-                    add_circle
+                  <span className={`material-symbols-outlined text-[18px] ${isAdminUser ? "text-admin-indigo" : "text-apple-blue"}`} aria-hidden="true">
+                    {isAdminUser ? "assignment_add" : "add_circle"}
                   </span>
-                  <span className="font-label text-label-lg whitespace-nowrap">Create Task</span>
+                  <span className="font-label text-label-lg whitespace-nowrap">
+                    {isAdminUser ? "Assign Task" : "Create Task"}
+                  </span>
                 </button>
               </section>
 
-              {/* B. Task Overview Cards */}
-              <section aria-label="Task statistics" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-gutter-lg items-stretch">
-                {/* Card 1: Total Tasks */}
-                <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
-                  <header className="flex items-center justify-between gap-gutter-sm">
-                    <h3 className="font-label text-label-lg text-light-on-surface-subtle">Total Tasks</h3>
-                    <span className="material-symbols-outlined text-[18px] text-light-on-surface-subtle" aria-hidden="true">
-                      checklist
-                    </span>
-                  </header>
-                  <div className="flex flex-col gap-gutter-xs">
-                    <p className="font-display text-display-lg text-light-on-surface tabular-nums">{total}</p>
-                    <p className="font-body text-body-sm text-light-on-surface-subtle">Across all categories</p>
-                  </div>
-                </article>
-
-                {/* Card 2: Pending Tasks */}
-                <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
-                  <header className="flex items-center justify-between gap-gutter-sm">
-                    <h3 className="font-label text-label-lg text-light-on-surface-subtle">Pending Tasks</h3>
-                    <span className="material-symbols-outlined text-[18px] text-apple-blue" aria-hidden="true">
-                      pending_actions
-                    </span>
-                  </header>
-                  <div className="flex flex-col gap-gutter-sm">
-                    <div className="flex items-center justify-between gap-gutter-sm">
-                      <p className="font-display text-display-lg text-light-on-surface tabular-nums">{pending}</p>
-                      <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums">
-                        {total ? `${Math.round((pending / total) * 100)}% of total` : "0%"}
+              {/* B. Overview Cards */}
+              {isAdminUser ? (
+                /* Admin 5 Compact Statistics Cards (matches Stitch Admin Screen) */
+                <section aria-label="Admin overview statistics" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-gutter-lg items-stretch">
+                  {/* Card 1: Total Employees */}
+                  <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-lg flex flex-col justify-between gap-gutter-md">
+                    <header className="flex items-center justify-between gap-gutter-sm">
+                      <h3 className="font-label text-label-md text-light-on-surface-subtle">Total Employees</h3>
+                      <span className="material-symbols-outlined text-[18px] text-light-on-surface-subtle flex-shrink-0" aria-hidden="true">
+                        group
                       </span>
+                    </header>
+                    <div className="flex flex-col gap-gutter-xs">
+                      <p className="font-display text-display-lg text-light-on-surface tabular-nums">
+                        {userList.length}
+                      </p>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle">
+                        {userList.filter((u) => u.isActive !== false).length} active accounts
+                      </p>
                     </div>
-                    <div className="w-full h-1.5 rounded-full bg-light-surface-hover overflow-hidden">
-                      <div
-                        className="h-full bg-apple-blue rounded-full transition-all duration-300"
-                        style={{ width: `${total ? Math.round((pending / total) * 100) : 0}%` }}
-                      />
-                    </div>
-                  </div>
-                </article>
+                  </article>
 
-                {/* Card 3: Completed Tasks */}
-                <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
-                  <header className="flex items-center justify-between gap-gutter-sm">
-                    <h3 className="font-label text-label-lg text-light-on-surface-subtle">Completed Tasks</h3>
-                    <span className="inline-flex items-center justify-center w-6 h-6 rounded-sm bg-success-bg text-success-text">
-                      <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                        check
+                  {/* Card 2: Assigned Tasks */}
+                  <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-lg flex flex-col justify-between gap-gutter-md">
+                    <header className="flex items-center justify-between gap-gutter-sm">
+                      <h3 className="font-label text-label-md text-light-on-surface-subtle">Assigned Tasks</h3>
+                      <span className="material-symbols-outlined text-[18px] text-admin-indigo flex-shrink-0" aria-hidden="true">
+                        assignment_ind
                       </span>
-                    </span>
-                  </header>
-                  <div className="flex flex-col gap-gutter-xs">
-                    <div className="flex items-center justify-between gap-gutter-sm">
-                      <p className="font-display text-display-lg text-light-on-surface tabular-nums">{completed}</p>
-                      <span className="font-label text-label-md text-success-text bg-success-bg px-gutter-sm py-0.5 rounded-sm tabular-nums whitespace-nowrap">
-                        {total ? `${Math.round((completed / total) * 100)}% done` : "0% done"}
-                      </span>
+                    </header>
+                    <div className="flex flex-col gap-gutter-xs">
+                      <p className="font-display text-display-lg text-light-on-surface tabular-nums">
+                        {adminAssignedTotal}
+                      </p>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle">Across all team members</p>
                     </div>
-                    <p className="font-body text-body-sm text-light-on-surface-subtle">Steady completion pace</p>
-                  </div>
-                </article>
+                  </article>
 
-                {/* Card 4: Overdue Tasks */}
-                <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
-                  <header className="flex items-center justify-between gap-gutter-sm">
-                    <h3 className="font-label text-label-lg text-light-on-surface-subtle">Overdue Tasks</h3>
-                    <span className="inline-flex items-center justify-center w-6 h-6 rounded-sm bg-error-bg text-error-text">
-                      <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                        priority_high
-                      </span>
-                    </span>
-                  </header>
-                  <div className="flex flex-col gap-gutter-xs">
-                    <p className="font-display text-display-lg text-error-text tabular-nums">{overdue}</p>
-                    <p className="font-body text-body-sm text-light-on-surface-subtle">
-                      {overdue === 1 ? "1 task requires attention" : `${overdue} tasks require attention`}
-                    </p>
-                  </div>
-                </article>
-              </section>
-
-              {/* C. Task Distribution / Productivity Overview */}
-              <section id="distribution-section" aria-label="Task distribution" className="grid grid-cols-1 lg:grid-cols-2 gap-gutter-xl items-stretch">
-                {/* Left: Tasks by Status */}
-                <article className="bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
-                  <header className="flex items-center justify-between gap-gutter-md">
-                    <div className="min-w-0">
-                      <h3 className="font-headline text-headline-md text-light-on-surface">Tasks by Status</h3>
-                      <p className="font-body text-body-sm text-light-on-surface-subtle text-pretty">Distribution across workflow states</p>
-                    </div>
-                    <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums whitespace-nowrap flex-shrink-0">
-                      {total} total
-                    </span>
-                  </header>
-                  <div className="flex flex-col gap-gutter-md">
-                    {[
-                      { label: "Pending", count: pending, color: "bg-light-on-surface-subtle" },
-                      { label: "In Progress", count: inProgress, color: "bg-apple-blue" },
-                      { label: "Completed", count: completed, color: "bg-success-dot" },
-                      { label: "Postponed", count: postponed, color: "bg-warning-dot" },
-                      { label: "Overdue", count: overdue, color: "bg-error-dot" },
-                    ].map((row) => {
-                      const pct = total ? Math.round((row.count / total) * 100) : 0;
-                      return (
-                        <div key={row.label} className="flex flex-col gap-gutter-xs">
-                          <div className="flex items-center justify-between">
-                            <span className="font-label text-label-md text-light-on-surface">{row.label}</span>
-                            <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums">
-                              {row.count} ({pct}%)
-                            </span>
-                          </div>
-                          <div className="w-full h-2 rounded-full bg-light-surface-hover overflow-hidden">
-                            <div className={`h-full ${row.color} rounded-full transition-all duration-300`} style={{ width: `${pct}%` }} />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </article>
-
-                {/* Right: Tasks by Priority & Categories */}
-                <article className="bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-lg">
-                  <header className="flex items-center justify-between gap-gutter-md">
-                    <div>
-                      <h3 className="font-headline text-headline-md text-light-on-surface">Tasks by Priority</h3>
-                      <p className="font-body text-body-sm text-light-on-surface-subtle">Urgency breakdown and category counts</p>
-                    </div>
-                  </header>
-                  <div className="grid grid-cols-2 gap-gutter-md">
-                    {[
-                      { name: "Urgent", dot: "bg-error-dot" },
-                      { name: "High", dot: "bg-warning-dot" },
-                      { name: "Medium", dot: "bg-apple-blue" },
-                      { name: "Low", dot: "bg-light-on-surface-subtle" },
-                    ].map((p) => {
-                      const count = tasks.filter((t) => t.priority === p.name).length;
-                      return (
-                        <div key={p.name} className="p-gutter-md rounded bg-light-surface border border-border-subtle flex items-center justify-between">
-                          <div className="flex items-center gap-gutter-sm">
-                            <span className={`w-2 h-2 rounded-full ${p.dot}`} />
-                            <span className="font-label text-label-lg text-light-on-surface">{p.name}</span>
-                          </div>
-                          <span className="font-title text-title-md text-light-on-surface tabular-nums">{count}</span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <div className="pt-gutter-md border-t border-border-subtle flex flex-wrap items-center gap-gutter-sm">
-                    {categories.map((c) => {
-                      const count = tasks.filter((t) => t.category === c).length;
-                      return (
-                        <span
-                          key={c}
-                          className="inline-flex items-center gap-gutter-xs px-gutter-sm py-1 rounded-sm bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface-subtle"
-                        >
-                          {c} <strong className="text-light-on-surface tabular-nums">{count}</strong>
+                  {/* Card 3: Pending Tasks */}
+                  <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-lg flex flex-col justify-between gap-gutter-md">
+                    <header className="flex items-center justify-between gap-gutter-sm">
+                      <h3 className="font-label text-label-md text-light-on-surface-subtle">Pending Tasks</h3>
+                      <span className="inline-flex items-center justify-center w-6 h-6 rounded-sm bg-warning-bg text-warning-text flex-shrink-0">
+                        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                          schedule
                         </span>
-                      );
-                    })}
-                  </div>
-                </article>
-              </section>
+                      </span>
+                    </header>
+                    <div className="flex flex-col gap-gutter-xs">
+                      <p className="font-display text-display-lg text-light-on-surface tabular-nums">
+                        {adminAssignedPending}
+                      </p>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle">Incomplete assignments</p>
+                    </div>
+                  </article>
+
+                  {/* Card 4: Completed Tasks */}
+                  <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-lg flex flex-col justify-between gap-gutter-md">
+                    <header className="flex items-center justify-between gap-gutter-sm">
+                      <h3 className="font-label text-label-md text-light-on-surface-subtle">Completed Tasks</h3>
+                      <span className="inline-flex items-center justify-center w-6 h-6 rounded-sm bg-success-bg text-success-text flex-shrink-0">
+                        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                          check
+                        </span>
+                      </span>
+                    </header>
+                    <div className="flex flex-col gap-gutter-xs">
+                      <div className="flex items-center justify-between gap-gutter-sm">
+                        <p className="font-display text-display-lg text-light-on-surface tabular-nums">
+                          {adminAssignedCompleted}
+                        </p>
+                        <span className="font-label text-label-md text-success-text bg-success-bg px-gutter-sm py-0.5 rounded-sm tabular-nums whitespace-nowrap">
+                          {adminCompletionRate}%
+                        </span>
+                      </div>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle">Completion rate</p>
+                    </div>
+                  </article>
+
+                  {/* Card 5: Overdue Tasks */}
+                  <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-lg flex flex-col justify-between gap-gutter-md">
+                    <header className="flex items-center justify-between gap-gutter-sm">
+                      <h3 className="font-label text-label-md text-light-on-surface-subtle">Overdue Tasks</h3>
+                      <span className="inline-flex items-center justify-center w-6 h-6 rounded-sm bg-error-bg text-error-text flex-shrink-0">
+                        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                          priority_high
+                        </span>
+                      </span>
+                    </header>
+                    <div className="flex flex-col gap-gutter-xs">
+                      <p className="font-display text-display-lg text-error-text tabular-nums">
+                        {adminAssignedOverdue}
+                      </p>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle">Past due date</p>
+                    </div>
+                  </article>
+                </section>
+              ) : (
+                /* Regular User Overview Cards */
+                <section aria-label="Task statistics" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-gutter-lg items-stretch">
+                  <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
+                    <header className="flex items-center justify-between gap-gutter-sm">
+                      <h3 className="font-label text-label-lg text-light-on-surface-subtle">Total Tasks</h3>
+                      <span className="material-symbols-outlined text-[18px] text-light-on-surface-subtle" aria-hidden="true">
+                        checklist
+                      </span>
+                    </header>
+                    <div className="flex flex-col gap-gutter-xs">
+                      <p className="font-display text-display-lg text-light-on-surface tabular-nums">{total}</p>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle">Across all categories</p>
+                    </div>
+                  </article>
+
+                  <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
+                    <header className="flex items-center justify-between gap-gutter-sm">
+                      <h3 className="font-label text-label-lg text-light-on-surface-subtle">Pending Tasks</h3>
+                      <span className="material-symbols-outlined text-[18px] text-apple-blue" aria-hidden="true">
+                        pending_actions
+                      </span>
+                    </header>
+                    <div className="flex flex-col gap-gutter-sm">
+                      <div className="flex items-center justify-between gap-gutter-sm">
+                        <p className="font-display text-display-lg text-light-on-surface tabular-nums">{pending}</p>
+                        <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums">
+                          {total ? `${Math.round((pending / total) * 100)}% of total` : "0%"}
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-light-surface-hover overflow-hidden">
+                        <div
+                          className="h-full bg-apple-blue rounded-full transition-all duration-300"
+                          style={{ width: `${total ? Math.round((pending / total) * 100) : 0}%` }}
+                        />
+                      </div>
+                    </div>
+                  </article>
+
+                  <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
+                    <header className="flex items-center justify-between gap-gutter-sm">
+                      <h3 className="font-label text-label-lg text-light-on-surface-subtle">Completed Tasks</h3>
+                      <span className="inline-flex items-center justify-center w-6 h-6 rounded-sm bg-success-bg text-success-text">
+                        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                          check
+                        </span>
+                      </span>
+                    </header>
+                    <div className="flex flex-col gap-gutter-xs">
+                      <div className="flex items-center justify-between gap-gutter-sm">
+                        <p className="font-display text-display-lg text-light-on-surface tabular-nums">{completed}</p>
+                        <span className="font-label text-label-md text-success-text bg-success-bg px-gutter-sm py-0.5 rounded-sm tabular-nums whitespace-nowrap">
+                          {total ? `${Math.round((completed / total) * 100)}% done` : "0% done"}
+                        </span>
+                      </div>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle">Steady completion pace</p>
+                    </div>
+                  </article>
+
+                  <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
+                    <header className="flex items-center justify-between gap-gutter-sm">
+                      <h3 className="font-label text-label-lg text-light-on-surface-subtle">Overdue Tasks</h3>
+                      <span className="inline-flex items-center justify-center w-6 h-6 rounded-sm bg-error-bg text-error-text">
+                        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                          priority_high
+                        </span>
+                      </span>
+                    </header>
+                    <div className="flex flex-col gap-gutter-xs">
+                      <p className="font-display text-display-lg text-error-text tabular-nums">{overdue}</p>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle">
+                        {overdue === 1 ? "1 task requires attention" : `${overdue} tasks require attention`}
+                      </p>
+                    </div>
+                  </article>
+                </section>
+              )}
+
+              {/* C. Team Progress / Task Distribution Overview */}
+              {isAdminUser ? (
+                <>
+                  {/* Team Progress Overview (Stitch Admin Screen) */}
+                  <section id="team-progress-section" aria-label="Team Progress" className="bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-md">
+                      <div>
+                        <h2 className="font-headline text-headline-md text-light-on-surface">Team Progress</h2>
+                        <p className="font-body text-body-sm text-light-on-surface-subtle">
+                          Status breakdown across administrator-assigned tasks only.
+                        </p>
+                      </div>
+                      <span className="font-label text-label-md text-admin-text bg-admin-tint px-gutter-md py-1 rounded-sm tabular-nums">
+                        {adminAssignedTotal} Total Assigned
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-gutter-lg">
+                      {[
+                        { label: "Total Assigned", count: adminAssignedTotal, bar: "bg-admin-indigo" },
+                        { label: "Completed", count: adminAssignedCompleted, bar: "bg-success-dot" },
+                        { label: "Pending", count: adminAssignedPending, bar: "bg-light-on-surface-subtle" },
+                        { label: "In Progress", count: adminAssignedTasks.filter((t) => t.status === "In Progress").length, bar: "bg-apple-blue" },
+                        { label: "Postponed", count: adminAssignedTasks.filter((t) => t.status === "Postponed").length, bar: "bg-warning-dot" },
+                        { label: "Overdue", count: adminAssignedOverdue, bar: "bg-error-dot" },
+                      ].map((item) => {
+                        const pct = adminAssignedTotal ? Math.round((item.count / adminAssignedTotal) * 100) : 0;
+                        return (
+                          <div key={item.label} className="p-gutter-md rounded bg-light-surface border border-border-subtle flex flex-col gap-gutter-sm">
+                            <div className="flex items-center justify-between gap-gutter-sm">
+                              <span className="font-label text-label-md text-light-on-surface">{item.label}</span>
+                              <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums">
+                                {item.count} ({pct}%)
+                              </span>
+                            </div>
+                            <div className="w-full h-2 rounded-full bg-light-surface-hover overflow-hidden">
+                              <div className={`h-full ${item.bar} rounded-full transition-all duration-300`} style={{ width: `${pct}%` }} />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+
+                  {/* Employee Performance Overview (Stitch Admin Screen) */}
+                  <section id="employee-overview-section" aria-label="Employee Overview" className="flex flex-col gap-gutter-lg">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-sm">
+                      <div>
+                        <h2 className="font-headline text-headline-md text-light-on-surface">Employee Overview</h2>
+                        <p className="font-body text-body-sm text-light-on-surface-subtle">
+                          Performance on admin-assigned tasks. Click an employee to filter their assigned tasks.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => navigate("/users")}
+                        className="font-label text-label-lg text-primary hover:underline inline-flex items-center gap-gutter-xs flex-shrink-0"
+                      >
+                        <span>Manage Employees</span>
+                        <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
+                      </button>
+                    </div>
+
+                    <div className="bg-light-surface-card border border-border-subtle rounded-md overflow-x-auto shadow-xs">
+                      <table className="w-full text-left border-collapse min-w-[720px]">
+                        <thead>
+                          <tr className="border-b border-border-subtle bg-light-surface">
+                            <th className="px-gutter-xl py-gutter-md font-label text-label-md text-light-on-surface-subtle">Employee</th>
+                            <th className="px-gutter-lg py-gutter-md font-label text-label-md text-light-on-surface-subtle">Role</th>
+                            <th className="px-gutter-lg py-gutter-md font-label text-label-md text-light-on-surface-subtle text-right">Assigned</th>
+                            <th className="px-gutter-lg py-gutter-md font-label text-label-md text-light-on-surface-subtle text-right">Completed</th>
+                            <th className="px-gutter-lg py-gutter-md font-label text-label-md text-light-on-surface-subtle text-right">Pending</th>
+                            <th className="px-gutter-lg py-gutter-md font-label text-label-md text-light-on-surface-subtle text-right">Overdue</th>
+                            <th className="px-gutter-lg py-gutter-md font-label text-label-md text-light-on-surface-subtle">Completion Rate</th>
+                            <th className="px-gutter-xl py-gutter-md font-label text-label-md text-light-on-surface-subtle text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border-subtle">
+                          {userList.length === 0 ? (
+                            <tr>
+                              <td colSpan={8} className="px-gutter-xl py-gutter-lg text-center font-body text-body-sm text-light-on-surface-subtle">
+                                Loading registered employees...
+                              </td>
+                            </tr>
+                          ) : (
+                            userList.map((emp) => {
+                              const stats = getEmployeeStats(emp.id);
+                              return (
+                                <tr
+                                  key={emp.id}
+                                  onClick={() => {
+                                    setSearchQuery(emp.name);
+                                    scrollToSection("admin-assigned-section");
+                                  }}
+                                  className="hover:bg-light-surface-hover cursor-pointer transition-colors"
+                                >
+                                  <td className="px-gutter-xl py-gutter-md">
+                                    <div className="flex items-center gap-gutter-md">
+                                      <div className="w-8 h-8 rounded-full bg-admin-indigo text-white flex items-center justify-center font-bold text-xs flex-shrink-0">
+                                        {getInitials(emp.name)}
+                                      </div>
+                                      <div className="flex flex-col min-w-0">
+                                        <span className="font-title text-title-md text-light-on-surface whitespace-nowrap">
+                                          {emp.name} {emp.id === user?.id && <span className="text-apple-blue font-semibold text-xs ml-1">(You)</span>}
+                                        </span>
+                                        <span className="font-body text-body-sm text-light-on-surface-subtle whitespace-nowrap">
+                                          {emp.email}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td className="px-gutter-lg py-gutter-md font-body text-body-sm text-light-on-surface whitespace-nowrap">
+                                    <span className="px-2 py-0.5 rounded text-xs uppercase font-label bg-light-surface border border-border-subtle text-light-on-surface-subtle">
+                                      {emp.role}
+                                    </span>
+                                  </td>
+                                  <td className="px-gutter-lg py-gutter-md font-label text-label-md text-light-on-surface text-right tabular-nums">
+                                    {stats.assigned}
+                                  </td>
+                                  <td className="px-gutter-lg py-gutter-md font-label text-label-md text-success-text text-right tabular-nums font-semibold">
+                                    {stats.completed}
+                                  </td>
+                                  <td className="px-gutter-lg py-gutter-md font-label text-label-md text-light-on-surface-subtle text-right tabular-nums">
+                                    {stats.pending}
+                                  </td>
+                                  <td className={`px-gutter-lg py-gutter-md font-label text-label-md ${stats.overdue > 0 ? "text-error-text font-bold" : "text-light-on-surface-subtle"} text-right tabular-nums`}>
+                                    {stats.overdue}
+                                  </td>
+                                  <td className="px-gutter-lg py-gutter-md">
+                                    <div className="flex items-center gap-gutter-sm min-w-[120px]">
+                                      <div className="flex-1 h-1.5 rounded-full bg-light-surface-hover overflow-hidden">
+                                        <div className="h-full bg-primary rounded-full transition-all duration-300" style={{ width: `${stats.rate}%` }} />
+                                      </div>
+                                      <span className="font-label text-label-md text-light-on-surface tabular-nums w-9 text-right font-medium">
+                                        {stats.rate}%
+                                      </span>
+                                    </div>
+                                  </td>
+                                  <td className="px-gutter-xl py-gutter-md text-right">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSearchQuery(emp.name);
+                                        scrollToSection("admin-assigned-section");
+                                      }}
+                                      className="px-gutter-md py-1 rounded bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface hover:bg-light-surface-card"
+                                    >
+                                      Filter
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                </>
+              ) : (
+                /* Regular User Productivity Overview */
+                <section id="distribution-section" aria-label="Task distribution" className="grid grid-cols-1 lg:grid-cols-2 gap-gutter-xl items-stretch">
+                  <article className="bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
+                    <header className="flex items-center justify-between gap-gutter-md">
+                      <div className="min-w-0">
+                        <h3 className="font-headline text-headline-md text-light-on-surface">Tasks by Status</h3>
+                        <p className="font-body text-body-sm text-light-on-surface-subtle text-pretty">Distribution across workflow states</p>
+                      </div>
+                      <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums whitespace-nowrap flex-shrink-0">
+                        {total} total
+                      </span>
+                    </header>
+                    <div className="flex flex-col gap-gutter-md">
+                      {[
+                        { label: "Pending", count: pending, color: "bg-light-on-surface-subtle" },
+                        { label: "In Progress", count: inProgress, color: "bg-apple-blue" },
+                        { label: "Completed", count: completed, color: "bg-success-dot" },
+                        { label: "Postponed", count: postponed, color: "bg-warning-dot" },
+                        { label: "Overdue", count: overdue, color: "bg-error-dot" },
+                      ].map((row) => {
+                        const pct = total ? Math.round((row.count / total) * 100) : 0;
+                        return (
+                          <div key={row.label} className="flex flex-col gap-gutter-xs">
+                            <div className="flex items-center justify-between">
+                              <span className="font-label text-label-md text-light-on-surface">{row.label}</span>
+                              <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums">
+                                {row.count} ({pct}%)
+                              </span>
+                            </div>
+                            <div className="w-full h-2 rounded-full bg-light-surface-hover overflow-hidden">
+                              <div className={`h-full ${row.color} rounded-full transition-all duration-300`} style={{ width: `${pct}%` }} />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </article>
+
+                  <article className="bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-lg">
+                    <header className="flex items-center justify-between gap-gutter-md">
+                      <div>
+                        <h3 className="font-headline text-headline-md text-light-on-surface">Tasks by Priority</h3>
+                        <p className="font-body text-body-sm text-light-on-surface-subtle">Urgency breakdown and category counts</p>
+                      </div>
+                    </header>
+                    <div className="grid grid-cols-2 gap-gutter-md">
+                      {[
+                        { name: "Urgent", dot: "bg-error-dot" },
+                        { name: "High", dot: "bg-warning-dot" },
+                        { name: "Medium", dot: "bg-apple-blue" },
+                        { name: "Low", dot: "bg-light-on-surface-subtle" },
+                      ].map((p) => {
+                        const count = tasks.filter((t) => t.priority === p.name).length;
+                        return (
+                          <div key={p.name} className="p-gutter-md rounded bg-light-surface border border-border-subtle flex items-center justify-between">
+                            <div className="flex items-center gap-gutter-sm">
+                              <span className={`w-2 h-2 rounded-full ${p.dot}`} />
+                              <span className="font-label text-label-lg text-light-on-surface">{p.name}</span>
+                            </div>
+                            <span className="font-title text-title-md text-light-on-surface tabular-nums">{count}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="pt-gutter-md border-t border-border-subtle flex flex-wrap items-center gap-gutter-sm">
+                      {categories.map((c) => {
+                        const count = tasks.filter((t) => t.category === c).length;
+                        return (
+                          <span
+                            key={c}
+                            className="inline-flex items-center gap-gutter-xs px-gutter-sm py-1 rounded-sm bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface-subtle"
+                          >
+                            {c} <strong className="text-light-on-surface tabular-nums">{count}</strong>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </article>
+                </section>
+              )}
 
               {/* D. Assigned by Admin Section */}
               <section id="admin-assigned-section" aria-label="Assigned by Admin" className="flex flex-col gap-gutter-lg">
@@ -981,78 +1439,131 @@ export default function Dashboard() {
                       <div className="flex flex-wrap items-center gap-gutter-sm">
                         <h2 className="font-headline text-headline-md text-light-on-surface whitespace-nowrap">Assigned by Admin</h2>
                         <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-0.5 rounded-sm bg-admin-tint text-admin-text whitespace-nowrap">
-                          <span className="font-label text-label-sm tracking-wide">READ-ONLY</span>
+                          <span className="font-label text-label-sm tracking-wide">
+                            {isAdminUser ? `${adminAssignedTotal} ASSIGNED TO OTHERS` : "READ-ONLY"}
+                          </span>
                         </span>
                       </div>
                       <p className="font-body text-body-sm text-light-on-surface-subtle text-pretty">
-                        Tasks assigned by an administrator. Update status anytime; core details are locked.
+                        {isAdminUser
+                          ? "Tasks assigned by you to other team members. Tasks completed by users are highlighted in green."
+                          : "Tasks assigned by an administrator. Update status anytime; core details are locked."}
                       </p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => filterByNav("admin-only")}
-                    className="font-label text-label-lg text-admin-text hover:underline inline-flex items-center gap-gutter-xs flex-shrink-0 whitespace-nowrap"
-                  >
-                    <span>View all assigned tasks</span>
-                    <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                      arrow_forward
-                    </span>
-                  </button>
+
+                  {/* Filter Toolbar for Assigned by Admin */}
+                  <div className="flex items-center gap-gutter-md flex-wrap">
+                    <select
+                      value={adminStatusFilter}
+                      onChange={(e) => setAdminStatusFilter(e.target.value)}
+                      aria-label="Filter assigned tasks by status"
+                      className="min-w-0 px-gutter-md py-1.5 rounded bg-light-surface-card border border-border-subtle font-label text-label-md text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                    >
+                      <option value="all">All Assignments ({adminAssignedTotal})</option>
+                      <option value="Pending">Pending</option>
+                      <option value="In Progress">In Progress</option>
+                      <option value="Completed">Completed ({adminAssignedCompleted})</option>
+                      <option value="Overdue">Overdue ({adminAssignedOverdue})</option>
+                    </select>
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-gutter-lg items-stretch">
-                  {adminTasks.length === 0 ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-gutter-lg items-stretch">
+                  {filteredAdminTasks.length === 0 ? (
                     <div className="col-span-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl text-center font-body text-body-md text-light-on-surface-subtle">
-                      No admin-assigned tasks right now.
+                      {isAdminUser
+                        ? "No tasks assigned to other team members matching this filter. Click 'Assign Task' above to delegate tasks."
+                        : "No admin-assigned tasks right now."}
                     </div>
                   ) : (
-                    adminTasks.map((task) => {
+                    filteredAdminTasks.map((task) => {
                       const dispStatus = getDisplayStatus(task);
                       const isDone = task.status === "Completed";
                       return (
                         <article
                           key={task.id}
                           onClick={() => openDrawer(task)}
-                          className={`h-full cursor-pointer ${
-                            isDone ? "bg-success-bg" : "bg-light-surface-card"
-                          } border border-border-subtle hover:border-admin-indigo rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md transition-colors duration-state-change ease-state-change`}
+                          className={`h-full cursor-pointer rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md transition-all duration-state-change ease-state-change ${
+                            isDone
+                              ? "bg-success-bg border-2 border-success-dot/40 shadow-sm hover:border-success-dot"
+                              : "bg-light-surface-card border border-border-subtle hover:border-admin-indigo hover:shadow-sm"
+                          }`}
                         >
                           <div className="flex flex-col gap-gutter-sm">
                             <div className="flex items-center justify-between gap-gutter-sm">
-                              <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-label-sm">
-                                <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
-                                  admin_panel_settings
+                              {isDone ? (
+                                <span className="inline-flex items-center gap-1 px-gutter-sm py-0.5 rounded-sm bg-success-dot/15 text-success-text font-label text-label-sm font-semibold">
+                                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                                    check_circle
+                                  </span>
+                                  COMPLETED BY USER
                                 </span>
-                                ADMIN ASSIGNED
-                              </span>
-                              <span
-                                title="Read-only: Only the assigning administrator can edit task details"
-                                className="inline-flex items-center gap-gutter-xs text-light-on-surface-subtle"
-                              >
-                                <span className="material-symbols-outlined text-[16px] text-admin-indigo" aria-hidden="true">
-                                  lock
+                              ) : (
+                                <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-label-sm">
+                                  <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                                    assignment_ind
+                                  </span>
+                                  ASSIGNED TASK
                                 </span>
-                              </span>
+                              )}
+
+                              {isAdminUser ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openDrawer(task);
+                                  }}
+                                  className="text-light-on-surface-subtle hover:text-primary p-0.5 rounded"
+                                  title="Edit or Reassign"
+                                >
+                                  <span className="material-symbols-outlined text-[16px]">edit</span>
+                                </button>
+                              ) : (
+                                <span
+                                  title="Read-only: Only the assigning administrator can edit core details"
+                                  className="inline-flex items-center gap-gutter-xs text-light-on-surface-subtle"
+                                >
+                                  <span className="material-symbols-outlined text-[16px] text-admin-indigo" aria-hidden="true">
+                                    lock
+                                  </span>
+                                </span>
+                              )}
                             </div>
-                            <h3 className={`font-title text-title-md ${isDone ? "line-through text-light-on-surface-subtle" : "text-light-on-surface"}`}>
+
+                            <h3
+                              className={`font-title text-title-md ${
+                                isDone
+                                  ? "line-through text-success-text/80 decoration-success-dot/60"
+                                  : "text-light-on-surface"
+                              }`}
+                            >
                               {task.title}
                             </h3>
-                            <p className="font-body text-body-sm text-light-on-surface-subtle line-clamp-2">{task.description}</p>
+                            {task.description && (
+                              <p className={`font-body text-body-sm line-clamp-2 ${isDone ? "text-success-text/75" : "text-light-on-surface-subtle"}`}>
+                                {task.description}
+                              </p>
+                            )}
                           </div>
 
-                          <div className="flex flex-col gap-gutter-sm pt-gutter-md border-t border-border-subtle">
-                            <div className="flex items-center justify-between font-body text-body-sm text-light-on-surface-subtle">
-                              <span>By {task.assignedBy}</span>
-                              <span>{task.category}</span>
+                          <div className={`flex flex-col gap-gutter-sm pt-gutter-md border-t ${isDone ? "border-success-dot/20" : "border-border-subtle"}`}>
+                            <div className="flex items-center justify-between font-body text-body-sm">
+                              <span className={`font-medium ${isDone ? "text-success-text font-semibold" : "text-light-on-surface"}`}>
+                                Assigned to: {task.assigneeName}
+                              </span>
+                              <span className={isDone ? "text-success-text/80" : "text-light-on-surface-subtle"}>
+                                {task.category}
+                              </span>
                             </div>
                             <div className="flex items-center justify-between gap-gutter-sm">
                               <div className="flex items-center gap-gutter-sm">
-                                <span className="inline-flex items-center gap-1.5 font-label text-label-md text-light-on-surface">
+                                <span className={`inline-flex items-center gap-1.5 font-label text-label-md ${isDone ? "text-success-text" : "text-light-on-surface"}`}>
                                   <span className={`w-2 h-2 rounded-full ${getPriorityDotClass(task.priority)}`} />
                                   {task.priority}
                                 </span>
-                                <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums">
+                                <span className={`font-label text-label-md tabular-nums ${isDone ? "text-success-text/80" : "text-light-on-surface-subtle"}`}>
                                   {formatDueDate(task.dueDate)}
                                 </span>
                               </div>
@@ -1070,8 +1581,19 @@ export default function Dashboard() {
               <section id="my-tasks-section" aria-label="My Tasks" className="flex flex-col gap-gutter-lg">
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-gutter-md">
                   <div>
-                    <h2 className="font-headline text-headline-md text-light-on-surface">My Tasks</h2>
-                    <p className="font-body text-body-sm text-light-on-surface-subtle">Everything you need to get done.</p>
+                    <div className="flex items-center gap-gutter-sm">
+                      <h2 className="font-headline text-headline-md text-light-on-surface">My Tasks</h2>
+                      {isAdminUser && (
+                        <span className="px-2 py-0.5 rounded-sm bg-primary-tint text-primary-text font-label text-label-sm font-semibold">
+                          PERSONAL TASKS ONLY
+                        </span>
+                      )}
+                    </div>
+                    <p className="font-body text-body-sm text-light-on-surface-subtle">
+                      {isAdminUser
+                        ? "Personal tasks assigned for yourself only. Tasks assigned to others are managed in the section above."
+                        : "Everything you need to get done."}
+                    </p>
                   </div>
 
                   {/* Quick Add Bar */}
@@ -1440,19 +1962,28 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* Right-Side Task Detail / Edit / Admin Read-Only Drawer */}
+      {/* Right-Side Task Detail / Edit / Admin Reassignment Drawer */}
       {activeDrawerTask && (
         <div className="fixed inset-0 z-50 flex justify-end bg-light-on-surface/20 backdrop-blur-xs">
           <div className="w-full max-w-md bg-light-surface-card border-l border-border-subtle p-0 flex flex-col shadow-2xl h-screen animate-in slide-in-from-right duration-200">
             <header className="flex items-center justify-between px-gutter-xl py-gutter-lg border-b border-border-subtle">
               <div className="flex items-center gap-gutter-sm">
-                {activeDrawerTask.isAdmin && (
+                {!isAdminUser && activeDrawerTask.isAdmin && (
                   <span className="material-symbols-outlined text-[18px] text-admin-indigo" aria-hidden="true">
                     lock
                   </span>
                 )}
+                {isAdminUser && (
+                  <span className="material-symbols-outlined text-[18px] text-admin-indigo" aria-hidden="true">
+                    assignment_ind
+                  </span>
+                )}
                 <h2 className="font-title text-title-md text-light-on-surface">
-                  {activeDrawerTask.isAdmin ? "Admin-Assigned Task" : "Edit Task"}
+                  {isAdminUser
+                    ? "Task Assignment Details"
+                    : activeDrawerTask.isAdmin
+                    ? "Admin-Assigned Task"
+                    : "Edit Task"}
                 </h2>
               </div>
               <button
@@ -1469,20 +2000,44 @@ export default function Dashboard() {
 
             <form onSubmit={saveDrawerChanges} className="flex-1 flex flex-col overflow-hidden">
               <div className="flex-1 overflow-y-auto p-gutter-xl flex flex-col gap-gutter-lg">
-                {/* Admin Read-only Notice */}
-                {activeDrawerTask.isAdmin && (
+                {/* Admin Read-only Notice for regular employees */}
+                {!isAdminUser && activeDrawerTask.isAdmin && (
                   <div className="p-gutter-md rounded bg-admin-tint border border-border-subtle flex items-start gap-gutter-sm">
                     <span className="material-symbols-outlined text-[18px] text-admin-indigo mt-0.5" aria-hidden="true">
                       admin_panel_settings
                     </span>
                     <div>
                       <p className="font-label text-label-md text-admin-text">
-                        Assigned by <span>{activeDrawerTask.assignedBy || "Marcus Chen"}</span>
+                        Assigned by <span>{activeDrawerTask.assignedBy || "Administrator"}</span>
                       </p>
                       <p className="font-body text-body-sm text-light-on-surface-subtle">
-                        Task details are read-only. You can update your status and progress notes below.
+                        Task core details are locked by the administrator. You can update your progress status and notes below.
                       </p>
                     </div>
+                  </div>
+                )}
+
+                {/* Assignee Selector for Admin */}
+                {isAdminUser && (
+                  <div className="flex flex-col gap-gutter-xs">
+                    <label htmlFor="edit-assignee" className="font-label text-label-md text-light-on-surface">
+                      Assigned To <span className="text-error-text">*</span>
+                    </label>
+                    <select
+                      id="edit-assignee"
+                      value={drawerForm.assigneeId || ""}
+                      onChange={(e) => setDrawerForm({ ...drawerForm, assigneeId: e.target.value })}
+                      className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                    >
+                      <option value={user?.id}>Assign to Myself Only ({user?.name || "Marcus"})</option>
+                      {userList
+                        .filter((u) => u.id !== user?.id)
+                        .map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.name} ({u.email})
+                          </option>
+                        ))}
+                    </select>
                   </div>
                 )}
 
@@ -1494,7 +2049,7 @@ export default function Dashboard() {
                     id="edit-title"
                     type="text"
                     required
-                    disabled={activeDrawerTask.isAdmin}
+                    disabled={!isAdminUser && activeDrawerTask.isAdmin}
                     value={drawerForm.title}
                     onChange={(e) => setDrawerForm({ ...drawerForm, title: e.target.value })}
                     className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-md text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue disabled:opacity-60 disabled:cursor-not-allowed"
@@ -1508,7 +2063,7 @@ export default function Dashboard() {
                   <textarea
                     id="edit-desc"
                     rows={3}
-                    disabled={activeDrawerTask.isAdmin}
+                    disabled={!isAdminUser && activeDrawerTask.isAdmin}
                     value={drawerForm.description}
                     onChange={(e) => setDrawerForm({ ...drawerForm, description: e.target.value })}
                     className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue disabled:opacity-60 disabled:cursor-not-allowed"
@@ -1538,7 +2093,7 @@ export default function Dashboard() {
                     </label>
                     <select
                       id="edit-priority"
-                      disabled={activeDrawerTask.isAdmin}
+                      disabled={!isAdminUser && activeDrawerTask.isAdmin}
                       value={drawerForm.priority}
                       onChange={(e) => setDrawerForm({ ...drawerForm, priority: e.target.value })}
                       className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue disabled:opacity-60 disabled:cursor-not-allowed"
@@ -1559,7 +2114,7 @@ export default function Dashboard() {
                     <input
                       id="edit-category"
                       type="text"
-                      disabled={activeDrawerTask.isAdmin}
+                      disabled={!isAdminUser && activeDrawerTask.isAdmin}
                       value={drawerForm.category}
                       onChange={(e) => setDrawerForm({ ...drawerForm, category: e.target.value })}
                       className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue disabled:opacity-60 disabled:cursor-not-allowed"
@@ -1572,7 +2127,7 @@ export default function Dashboard() {
                     <input
                       id="edit-due"
                       type="date"
-                      disabled={activeDrawerTask.isAdmin}
+                      disabled={!isAdminUser && activeDrawerTask.isAdmin}
                       value={drawerForm.dueDate}
                       onChange={(e) => setDrawerForm({ ...drawerForm, dueDate: e.target.value })}
                       className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue disabled:opacity-60 disabled:cursor-not-allowed"
@@ -1620,12 +2175,19 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* Create Task Modal */}
+      {/* Create Task Modal / Assignment Drawer */}
       {createModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-light-on-surface/30 backdrop-blur-xs p-4">
-          <div className="rounded-md border border-border-subtle bg-light-surface-card p-0 w-full max-w-lg shadow-2xl animate-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-light-on-surface/30 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="rounded-md border border-border-subtle bg-light-surface-card p-0 w-full max-w-lg shadow-2xl animate-in zoom-in-95 duration-150 my-8">
             <header className="flex items-center justify-between px-gutter-xl py-gutter-lg border-b border-border-subtle">
-              <h2 className="font-title text-title-md text-light-on-surface">Create New Task</h2>
+              <div className="flex items-center gap-gutter-sm">
+                <span className="material-symbols-outlined text-[18px] text-admin-indigo" aria-hidden="true">
+                  {isAdminUser ? "assignment_add" : "add_task"}
+                </span>
+                <h2 className="font-title text-title-md text-light-on-surface">
+                  {isAdminUser ? "Create Task Assignment" : "Create New Task"}
+                </h2>
+              </div>
               <button
                 type="button"
                 aria-label="Close modal"
@@ -1724,6 +2286,101 @@ export default function Dashboard() {
                   </select>
                 </div>
               </div>
+
+              {/* Employee Selector for Admin (Single or Multiple) */}
+              {isAdminUser && (
+                <div className="flex flex-col gap-gutter-sm">
+                  <div className="flex items-center justify-between">
+                    <span className="font-label text-label-md text-light-on-surface">
+                      Assign To <span className="text-error-text">*</span>
+                    </span>
+                    <span className="font-body text-body-xs text-light-on-surface-subtle">
+                      Select one or multiple employees
+                    </span>
+                  </div>
+
+                  {/* Quick Select Helpers */}
+                  <div className="flex items-center gap-3 py-1">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedAssigneeIds(userList.map((u) => u.id))}
+                      className="font-label text-label-sm text-primary hover:underline"
+                    >
+                      Select All
+                    </button>
+                    <span className="text-border-strong">•</span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedAssigneeIds([])}
+                      className="font-label text-label-sm text-light-on-surface-subtle hover:underline"
+                    >
+                      Clear Selection
+                    </button>
+                    <span className="text-border-strong">•</span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedAssigneeIds([user?.id])}
+                      className="font-label text-label-sm text-admin-text hover:underline"
+                    >
+                      Assign to Myself Only
+                    </button>
+                  </div>
+
+                  <div className="border border-border-subtle rounded bg-light-surface divide-y divide-border-subtle max-h-48 overflow-y-auto">
+                    {userList.length === 0 ? (
+                      <div className="p-gutter-md text-center font-body text-body-sm text-light-on-surface-subtle">
+                        Loading employees...
+                      </div>
+                    ) : (
+                      userList.map((emp) => {
+                        const isChecked = selectedAssigneeIds.includes(emp.id);
+                        const isSelf = emp.id === user?.id;
+                        return (
+                          <label
+                            key={emp.id}
+                            className={`flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm hover:bg-light-surface-hover cursor-pointer transition-colors ${
+                              isChecked ? "bg-primary-tint/40" : ""
+                            }`}
+                          >
+                            <span className="flex items-center gap-gutter-sm min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => {
+                                  setSelectedAssigneeIds((prev) =>
+                                    prev.includes(emp.id)
+                                      ? prev.filter((id) => id !== emp.id)
+                                      : [...prev, emp.id]
+                                  );
+                                }}
+                                className="rounded border-border-strong text-primary focus:ring-primary w-4 h-4 flex-shrink-0"
+                              />
+                              <div className="w-7 h-7 rounded-full bg-admin-indigo text-white flex items-center justify-center font-bold text-xs flex-shrink-0">
+                                {getInitials(emp.name)}
+                              </div>
+                              <span className="flex flex-col min-w-0">
+                                <span className="font-body text-body-sm text-light-on-surface font-medium truncate">
+                                  {emp.name} {isSelf && <span className="text-apple-blue font-semibold text-xs ml-1">(You)</span>}
+                                </span>
+                                <span className="font-body text-body-xs text-light-on-surface-subtle truncate text-xs">
+                                  {emp.email}
+                                </span>
+                              </span>
+                            </span>
+                            <span className="px-2 py-0.5 rounded text-[11px] font-label uppercase tracking-wider bg-light-surface-card border border-border-subtle text-light-on-surface-subtle flex-shrink-0">
+                              {emp.role}
+                            </span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                  <p className="font-body text-body-sm text-admin-text bg-admin-tint px-gutter-md py-gutter-xs rounded-sm">
+                    When multiple employees are selected, each receives an individual task assignment.
+                  </p>
+                </div>
+              )}
+
               <footer className="pt-gutter-md border-t border-border-subtle flex items-center justify-end gap-gutter-sm">
                 <button
                   type="button"
@@ -1736,7 +2393,7 @@ export default function Dashboard() {
                   type="submit"
                   className="px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary hover:bg-primary-text font-label text-label-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                 >
-                  Create Task
+                  {isAdminUser ? "Assign Task" : "Create Task"}
                 </button>
               </footer>
             </form>

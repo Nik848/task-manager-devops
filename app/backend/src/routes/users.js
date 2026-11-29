@@ -19,6 +19,7 @@ router.get("/", async (req, res, next) => {
           name: users.name,
           email: users.email,
           role: users.role,
+          isActive: users.isActive,
         })
         .from(users);
       return res.json({ users: all });
@@ -31,6 +32,7 @@ router.get("/", async (req, res, next) => {
         name: users.name,
         email: users.email,
         role: users.role,
+        isActive: users.isActive,
       })
       .from(users)
       .where(eq(users.id, req.user.id))
