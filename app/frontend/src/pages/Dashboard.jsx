@@ -29,6 +29,7 @@ export default function Dashboard() {
   // Admin user list for task assignment
   const [userList, setUserList] = useState([]);
   const [selectedAssigneeIds, setSelectedAssigneeIds] = useState([]);
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState(null);
   const [adminStatusFilter, setAdminStatusFilter] = useState("all");
 
   // Create Task Modal
@@ -100,15 +101,13 @@ export default function Dashboard() {
     const updated = dbTask.updatedAt ? dbTask.updatedAt.split("T")[0] : created;
 
     const isAdminUser = user?.role === "admin";
-    // For admin: task is considered "assigned to others" if assignee is not the admin
-    // For regular user: task is admin-assigned if created by an admin
+    // Check if task was assigned by an admin to someone else
     const isAdminAssigned = Boolean(
       dbTask.isAdmin ||
       dbTask.assignedByAdmin ||
-      (isAdminUser
-        ? (dbTask.assigneeId && dbTask.assigneeId !== user?.id)
-        : ((dbTask.creatorRole === "admin" && dbTask.createdBy !== user?.id) ||
-           (dbTask.createdBy && user?.id && dbTask.createdBy !== user?.id)))
+      (dbTask.creatorRole === "admin" && dbTask.assigneeId && dbTask.assigneeId !== dbTask.createdBy) ||
+      (isAdminUser && dbTask.createdBy === user?.id && dbTask.assigneeId && dbTask.assigneeId !== user?.id) ||
+      (!isAdminUser && dbTask.creatorRole === "admin" && dbTask.createdBy !== user?.id)
     );
 
     const assignerName = dbTask.creatorName || (dbTask.createdBy === user?.id ? (user?.name || "Marcus Chen") : "Admin");
@@ -124,6 +123,7 @@ export default function Dashboard() {
       status: st,
       isAdmin: isAdminAssigned,
       assignedBy: assignerName,
+      creatorRole: dbTask.creatorRole,
       createdBy: dbTask.createdBy,
       assigneeId: dbTask.assigneeId,
       assigneeName: assigneeName,
@@ -321,15 +321,24 @@ export default function Dashboard() {
     const title = quickTitle.trim();
     if (!title) return;
 
+    const isAdminUser = user?.role === "admin";
+    const targetAssigneeId = (isAdminUser && selectedEmployeeId) ? selectedEmployeeId : (user?.id || null);
+    const targetAssignee = (isAdminUser && selectedEmployeeId) ? userList.find((u) => u.id === selectedEmployeeId) : user;
+
     const optimistic = {
       id: "temp-" + Date.now(),
       title,
       description: "Added via quick add.",
-      category: "Product",
+      category: "Operations",
       priority: "Medium",
       dueDate: TODAY,
       status: "Pending",
-      isAdmin: false,
+      isAdmin: Boolean(isAdminUser && selectedEmployeeId && selectedEmployeeId !== user?.id),
+      assignedBy: user?.name || "Admin",
+      createdBy: user?.id,
+      assigneeId: targetAssigneeId,
+      assigneeName: targetAssignee?.name || (user?.name || "Marcus Chen"),
+      assigneeEmail: targetAssignee?.email || "",
       notes: "",
       createdAt: TODAY,
       modifiedAt: TODAY,
@@ -337,7 +346,7 @@ export default function Dashboard() {
 
     setTasks((prev) => [optimistic, ...prev]);
     setQuickTitle("");
-    showToast("Task added to list");
+    showToast(targetAssigneeId !== user?.id ? `Task assigned to ${targetAssignee?.name || "employee"}` : "Task added to list");
 
     try {
       const res = await api.post("/api/tasks", {
@@ -346,7 +355,7 @@ export default function Dashboard() {
         priority: "medium",
         status: "todo",
         dueDate: TODAY,
-        assigneeId: user?.id || null,
+        assigneeId: targetAssigneeId,
       });
       if (res.task) {
         setTasks((prev) => prev.map((t) => (t.id === optimistic.id ? mapFromDb(res.task) : t)));
@@ -509,10 +518,11 @@ export default function Dashboard() {
   const filterByNav = (target) => {
     if (target === "Completed" || target === "Postponed") {
       setStatusFilter(target);
-      scrollToSection("my-tasks-section");
-    } else if (target === "my-tasks") {
+      scrollToSection("tasks-section");
+    } else if (target === "my-tasks" || target === "tasks") {
       setStatusFilter("all");
-      scrollToSection("my-tasks-section");
+      setSelectedEmployeeId(null);
+      scrollToSection("tasks-section");
     } else if (target === "admin-only") {
       scrollToSection("admin-assigned-section");
     }
@@ -528,11 +538,18 @@ export default function Dashboard() {
     ? tasks.filter((t) => t.assigneeId && t.assigneeId !== user?.id)
     : tasks.filter((t) => t.isAdmin);
 
-  // 2. "My Tasks" list (Personal tasks only):
-  // For admin: ONLY personal tasks the admin assigned to himself
+  // Selected employee for admin detail inspection
+  const selectedEmployee = isAdminUser && selectedEmployeeId ? userList.find((u) => u.id === selectedEmployeeId) : null;
+
+  // 2. "Tasks" list:
+  // For admin:
+  //   - Default (selectedEmployeeId === null): ONLY personal tasks the admin assigned to himself
+  //   - If an employee is selected: ALL tasks of that employee (both admin-assigned and personal)
   // For user: user's personal / self-assigned tasks
-  const personalTasks = isAdminUser
-    ? tasks.filter((t) => !t.assigneeId || t.assigneeId === user?.id)
+  const sectionTasks = isAdminUser
+    ? (selectedEmployeeId
+        ? tasks.filter((t) => t.assigneeId === selectedEmployeeId || t.createdBy === selectedEmployeeId)
+        : tasks.filter((t) => (!t.assigneeId || t.assigneeId === user?.id) && (t.createdBy === user?.id || !t.createdBy)))
     : tasks.filter((t) => !t.isAdmin || t.createdBy === user?.id);
 
   // Stats for Admin vs Normal user
@@ -552,7 +569,8 @@ export default function Dashboard() {
   const inProgress = tasks.filter((t) => getDisplayStatus(t) === "In Progress").length;
   const postponed = tasks.filter((t) => getDisplayStatus(t) === "Postponed").length;
   const adminTasksCount = adminAssignedTasks.length;
-  const myTasksCount = personalTasks.length;
+  const tasksSectionCount = sectionTasks.length;
+  const myTasksCount = sectionTasks.length;
 
   const adminTasks = adminAssignedTasks;
 
@@ -574,16 +592,17 @@ export default function Dashboard() {
   // Helper for Admin Employee Overview
   const getEmployeeStats = (empId) => {
     const empTasks = adminAssignedTasks.filter((t) => t.assigneeId === empId);
+    const empAllTasks = tasks.filter((t) => t.assigneeId === empId || t.createdBy === empId);
     const assigned = empTasks.length;
     const completedCount = empTasks.filter((t) => t.status === "Completed").length;
     const overdueCount = empTasks.filter((t) => isOverdue(t)).length;
     const pendingCount = assigned - completedCount;
     const rate = assigned ? Math.round((completedCount / assigned) * 100) : 0;
-    return { assigned, completed: completedCount, pending: pendingCount, overdue: overdueCount, rate };
+    return { assigned, totalAll: empAllTasks.length, completed: completedCount, pending: pendingCount, overdue: overdueCount, rate };
   };
 
-  // Filter My Tasks — strictly personal tasks for admin
-  let filteredMyTasks = [...personalTasks];
+  // Filter Tasks list
+  let filteredMyTasks = [...sectionTasks];
   if (searchQuery.trim()) {
     const q = searchQuery.toLowerCase();
     filteredMyTasks = filteredMyTasks.filter(
@@ -759,10 +778,10 @@ export default function Dashboard() {
                   )}
                   <li>
                     <a
-                      href="#my-tasks"
+                      href="#tasks"
                       onClick={(e) => {
                         e.preventDefault();
-                        filterByNav("my-tasks");
+                        filterByNav("tasks");
                         setMobileSidebarOpen(false);
                       }}
                       className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
@@ -771,10 +790,10 @@ export default function Dashboard() {
                         <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
                           task_alt
                         </span>
-                        <span className="font-label text-label-lg truncate">My Tasks</span>
+                        <span className="font-label text-label-lg truncate">Tasks</span>
                       </span>
                       <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums flex-shrink-0">
-                        {myTasksCount}
+                        {tasksSectionCount}
                       </span>
                     </a>
                   </li>
@@ -1234,17 +1253,29 @@ export default function Dashboard() {
                       <div>
                         <h2 className="font-headline text-headline-md text-light-on-surface">Employee Overview</h2>
                         <p className="font-body text-body-sm text-light-on-surface-subtle">
-                          Performance on admin-assigned tasks. Click an employee to filter their assigned tasks.
+                          Performance overview. Click an employee to view all their tasks (both admin-assigned and personal) in the Tasks section below.
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => navigate("/users")}
-                        className="font-label text-label-lg text-primary hover:underline inline-flex items-center gap-gutter-xs flex-shrink-0"
-                      >
-                        <span>Manage Employees</span>
-                        <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
-                      </button>
+                      <div className="flex items-center gap-2">
+                        {selectedEmployeeId && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedEmployeeId(null)}
+                            className="font-label text-label-md text-admin-text bg-admin-tint px-gutter-md py-1 rounded border border-admin-indigo/20 hover:bg-admin-tint/80 inline-flex items-center gap-1"
+                          >
+                            <span className="material-symbols-outlined text-[14px]">close</span>
+                            Reset to Admin Tasks
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => navigate("/users")}
+                          className="font-label text-label-lg text-primary hover:underline inline-flex items-center gap-gutter-xs flex-shrink-0"
+                        >
+                          <span>Manage Employees</span>
+                          <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div className="bg-light-surface-card border border-border-subtle rounded-md overflow-x-auto shadow-xs">
@@ -1271,23 +1302,32 @@ export default function Dashboard() {
                           ) : (
                             userList.map((emp) => {
                               const stats = getEmployeeStats(emp.id);
+                              const isSelected = selectedEmployeeId === emp.id;
                               return (
                                 <tr
                                   key={emp.id}
                                   onClick={() => {
-                                    setSearchQuery(emp.name);
-                                    scrollToSection("admin-assigned-section");
+                                    setSelectedEmployeeId(isSelected ? null : emp.id);
+                                    scrollToSection("tasks-section");
                                   }}
-                                  className="hover:bg-light-surface-hover cursor-pointer transition-colors"
+                                  className={`hover:bg-light-surface-hover cursor-pointer transition-colors ${
+                                    isSelected ? "bg-primary-tint/30" : ""
+                                  }`}
                                 >
                                   <td className="px-gutter-xl py-gutter-md">
                                     <div className="flex items-center gap-gutter-md">
-                                      <div className="w-8 h-8 rounded-full bg-admin-indigo text-white flex items-center justify-center font-bold text-xs flex-shrink-0">
+                                      <div className={`w-8 h-8 rounded-full ${isSelected ? "bg-primary text-white" : "bg-admin-indigo text-white"} flex items-center justify-center font-bold text-xs flex-shrink-0`}>
                                         {getInitials(emp.name)}
                                       </div>
                                       <div className="flex flex-col min-w-0">
-                                        <span className="font-title text-title-md text-light-on-surface whitespace-nowrap">
-                                          {emp.name} {emp.id === user?.id && <span className="text-apple-blue font-semibold text-xs ml-1">(You)</span>}
+                                        <span className="font-title text-title-md text-light-on-surface whitespace-nowrap flex items-center gap-1.5">
+                                          {emp.name}
+                                          {emp.id === user?.id && <span className="text-apple-blue font-semibold text-xs ml-1">(You)</span>}
+                                          {isSelected && (
+                                            <span className="px-1.5 py-0.5 rounded bg-primary text-on-primary font-label text-[10px] uppercase font-bold">
+                                              Active
+                                            </span>
+                                          )}
                                         </span>
                                         <span className="font-body text-body-sm text-light-on-surface-subtle whitespace-nowrap">
                                           {emp.email}
@@ -1323,17 +1363,32 @@ export default function Dashboard() {
                                     </div>
                                   </td>
                                   <td className="px-gutter-xl py-gutter-md text-right">
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setSearchQuery(emp.name);
-                                        scrollToSection("admin-assigned-section");
-                                      }}
-                                      className="px-gutter-md py-1 rounded bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface hover:bg-light-surface-card"
-                                    >
-                                      Filter
-                                    </button>
+                                    {isSelected ? (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setSelectedEmployeeId(null);
+                                        }}
+                                        className="px-gutter-md py-1 rounded bg-admin-tint text-admin-text font-label text-label-md font-semibold hover:bg-admin-tint/80 inline-flex items-center gap-1"
+                                      >
+                                        <span className="material-symbols-outlined text-[14px]">check</span>
+                                        Selected
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setSelectedEmployeeId(emp.id);
+                                          scrollToSection("tasks-section");
+                                        }}
+                                        className="px-gutter-md py-1 rounded bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface hover:bg-light-surface-card hover:border-primary inline-flex items-center gap-1"
+                                      >
+                                        <span className="material-symbols-outlined text-[14px]">visibility</span>
+                                        View Tasks
+                                      </button>
+                                    )}
                                   </td>
                                 </tr>
                               );
@@ -1577,21 +1632,40 @@ export default function Dashboard() {
                 </div>
               </section>
 
-              {/* E. My Tasks — Main Task List */}
-              <section id="my-tasks-section" aria-label="My Tasks" className="flex flex-col gap-gutter-lg">
+              {/* E. Tasks — Main Task List */}
+              <section id="tasks-section" aria-label="Tasks" className="flex flex-col gap-gutter-lg">
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-gutter-md">
                   <div>
-                    <div className="flex items-center gap-gutter-sm">
-                      <h2 className="font-headline text-headline-md text-light-on-surface">My Tasks</h2>
+                    <div className="flex items-center gap-gutter-sm flex-wrap">
+                      <h2 className="font-headline text-headline-md text-light-on-surface">Tasks</h2>
                       {isAdminUser && (
-                        <span className="px-2 py-0.5 rounded-sm bg-primary-tint text-primary-text font-label text-label-sm font-semibold">
-                          PERSONAL TASKS ONLY
-                        </span>
+                        selectedEmployee ? (
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="px-2.5 py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-label-sm font-semibold inline-flex items-center gap-1">
+                              <span className="material-symbols-outlined text-[14px]">person</span>
+                              EMPLOYEE: {selectedEmployee.name.toUpperCase()} (ALL TASKS)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedEmployeeId(null)}
+                              className="text-xs px-2 py-0.5 rounded bg-light-surface border border-border-subtle hover:bg-light-surface-hover text-light-on-surface inline-flex items-center gap-1 font-label"
+                            >
+                              <span className="material-symbols-outlined text-[13px]">close</span>
+                              Back to Admin Tasks
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-sm bg-primary-tint text-primary-text font-label text-label-sm font-semibold">
+                            ADMIN TASKS ONLY
+                          </span>
+                        )
                       )}
                     </div>
                     <p className="font-body text-body-sm text-light-on-surface-subtle">
                       {isAdminUser
-                        ? "Personal tasks assigned for yourself only. Tasks assigned to others are managed in the section above."
+                        ? selectedEmployee
+                          ? `Showing all tasks for ${selectedEmployee.name} — both admin-assigned and personal tasks.`
+                          : "Showing personal tasks for yourself only by default. Click any employee in the Employee Overview table above to view all their tasks."
                         : "Everything you need to get done."}
                     </p>
                   </div>
@@ -1601,7 +1675,7 @@ export default function Dashboard() {
                     <input
                       id="quick-add-input"
                       type="text"
-                      placeholder="Quick add a task..."
+                      placeholder={isAdminUser && selectedEmployee ? `Assign task to ${selectedEmployee.name}...` : "Quick add a task..."}
                       value={quickTitle}
                       onChange={(e) => setQuickTitle(e.target.value)}
                       className="flex-1 sm:w-64 min-w-0 px-gutter-md py-1.5 rounded bg-light-surface-card border border-border-subtle font-body text-body-sm text-light-on-surface placeholder:text-light-on-surface-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
@@ -1618,6 +1692,26 @@ export default function Dashboard() {
                 {/* Task List Toolbar */}
                 <div className="bg-light-surface-card border border-border-subtle rounded-md p-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
                   <div className="flex flex-wrap items-center gap-gutter-sm flex-1 min-w-0">
+                    {/* Admin Employee Switcher */}
+                    {isAdminUser && userList.length > 0 && (
+                      <select
+                        value={selectedEmployeeId || "admin-default"}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSelectedEmployeeId(val === "admin-default" ? null : val);
+                        }}
+                        aria-label="Filter tasks by employee"
+                        className="min-w-0 max-w-full px-gutter-md py-1.5 rounded bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue font-semibold"
+                      >
+                        <option value="admin-default">Admin Tasks (Default)</option>
+                        {userList.map((emp) => (
+                          <option key={emp.id} value={emp.id}>
+                            Employee: {emp.name} {emp.id === user?.id ? "(You)" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
                     {/* Search */}
                     <div className="relative w-full sm:w-52 min-w-0">
                       <span
@@ -1793,12 +1887,24 @@ export default function Dashboard() {
                                 >
                                   {task.title}
                                 </h3>
-                                {task.isAdmin && (
+                                {isAdminUser && selectedEmployee ? (
+                                  (task.isAdmin || (task.createdBy && task.createdBy !== selectedEmployee.id) || task.creatorRole === "admin") ? (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-[10px] uppercase font-bold tracking-wider">
+                                      <span className="material-symbols-outlined text-[12px]">admin_panel_settings</span>
+                                      Admin Assigned
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-light-surface border border-border-subtle text-light-on-surface font-label text-[10px] uppercase font-semibold">
+                                      <span className="material-symbols-outlined text-[12px]">person</span>
+                                      Personal Task
+                                    </span>
+                                  )
+                                ) : task.isAdmin ? (
                                   <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-[10px] uppercase font-bold tracking-wider">
                                     <span className="material-symbols-outlined text-[12px]">admin_panel_settings</span>
                                     Admin
                                   </span>
-                                )}
+                                ) : null}
                               </div>
                               <p className="font-body text-body-sm text-light-on-surface-subtle mt-1 line-clamp-2">
                                 {task.description}
@@ -1857,12 +1963,24 @@ export default function Dashboard() {
                                 >
                                   {task.title}
                                 </span>
-                                {task.isAdmin && (
+                                {isAdminUser && selectedEmployee ? (
+                                  (task.isAdmin || (task.createdBy && task.createdBy !== selectedEmployee.id) || task.creatorRole === "admin") ? (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-[10px] uppercase font-bold tracking-wider flex-shrink-0">
+                                      <span className="material-symbols-outlined text-[12px]">admin_panel_settings</span>
+                                      Admin Assigned
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-light-surface border border-border-subtle text-light-on-surface font-label text-[10px] uppercase font-semibold flex-shrink-0">
+                                      <span className="material-symbols-outlined text-[12px]">person</span>
+                                      Personal Task
+                                    </span>
+                                  )
+                                ) : task.isAdmin ? (
                                   <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-[10px] uppercase font-bold tracking-wider flex-shrink-0">
                                     <span className="material-symbols-outlined text-[12px]">admin_panel_settings</span>
                                     Admin
                                   </span>
-                                )}
+                                ) : null}
                               </div>
                               <span className="font-body text-body-sm text-light-on-surface-subtle truncate">
                                 {task.category} · {formatDueDate(task.dueDate)} ·{" "}
@@ -1870,9 +1988,15 @@ export default function Dashboard() {
                                   <span className={`inline-block w-1.5 h-1.5 rounded-full ${getPriorityDotClass(task.priority)}`} />
                                   {task.priority} Priority
                                 </span>
-                                {task.isAdmin && (
+                                {isAdminUser && selectedEmployee ? (
+                                  (task.isAdmin || (task.createdBy && task.createdBy !== selectedEmployee.id) || task.creatorRole === "admin") ? (
+                                    <span className="ml-1 text-admin-text font-medium">· Assigned by {task.assignedBy}</span>
+                                  ) : (
+                                    <span className="ml-1 text-light-on-surface-subtle font-medium">· Personal task by {selectedEmployee.name}</span>
+                                  )
+                                ) : task.isAdmin ? (
                                   <span className="ml-1 text-admin-text font-medium">· Assigned by {task.assignedBy}</span>
-                                )}
+                                ) : null}
                               </span>
                             </div>
                           </div>
