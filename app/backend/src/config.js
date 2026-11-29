@@ -5,8 +5,8 @@ export const config = {
   databaseUrl: process.env.DATABASE_URL,
   jwtSecret: process.env.JWT_SECRET,
   corsOrigin: process.env.CORS_ORIGIN
-    ? process.env.CORS_ORIGIN.split(",").map((s) => s.trim())
-    : ["http://localhost:5173", "http://localhost:8080"],
+    ? (process.env.CORS_ORIGIN.trim() === "*" ? "*" : process.env.CORS_ORIGIN.split(",").map((s) => s.trim()))
+    : ["http://localhost:5173", "http://localhost:8080", "http://localhost"],
   adminEmail: process.env.ADMIN_EMAIL,
   adminPassword: process.env.ADMIN_PASSWORD,
   adminName: process.env.ADMIN_NAME || "Admin",
