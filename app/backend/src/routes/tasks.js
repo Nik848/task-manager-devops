@@ -86,6 +86,7 @@ router.get("/", async (req, res, next) => {
         createdAt: tasks.createdAt,
         updatedAt: tasks.updatedAt,
         assigneeName: users.name,
+        assigneeEmail: users.email,
         creatorName: creators.name,
         creatorRole: creators.role,
       })
@@ -104,7 +105,7 @@ router.get("/", async (req, res, next) => {
 // ─── POST /api/tasks ─────────────────────────────────────────────────────────
 router.post("/", async (req, res, next) => {
   try {
-    const { title, description, status, priority, dueDate, assigneeId } =
+    const { title, description, status, priority, dueDate, assigneeId, assigneeIds } =
       req.body;
 
     if (!title || !title.trim()) {
@@ -116,6 +117,32 @@ router.post("/", async (req, res, next) => {
     if (priority && !["low", "medium", "high"].includes(priority)) {
       return res.status(400).json({ error: "Invalid priority" });
     }
+
+    // Support multiple assignees for admins
+    if (Array.isArray(assigneeIds) && assigneeIds.length > 0) {
+      if (
+        req.user.role !== "admin" &&
+        assigneeIds.some((id) => id !== req.user.id)
+      ) {
+        return res
+          .status(403)
+          .json({ error: "You can only assign tasks to yourself" });
+      }
+
+      const rowsToInsert = assigneeIds.map((aId) => ({
+        title: title.trim(),
+        description: description || null,
+        status: status || "todo",
+        priority: priority || "medium",
+        dueDate: dueDate ? new Date(dueDate) : null,
+        assigneeId: aId || req.user.id,
+        createdBy: req.user.id,
+      }));
+
+      const created = await db.insert(tasks).values(rowsToInsert).returning();
+      return res.status(201).json({ tasks: created, task: created[0] });
+    }
+
     if (
       req.user.role !== "admin" &&
       assigneeId &&
