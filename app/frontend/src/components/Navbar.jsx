@@ -58,7 +58,6 @@ export default function Navbar() {
             </Link>
 
             <div className="hidden sm:flex items-center space-x-1.5">
-              {navItem("/dashboard", "Dashboard")}
               {navItem("/tasks", "Tasks")}
               {user?.role === "admin" && navItem("/users", "User Management")}
             </div>
@@ -110,13 +109,6 @@ export default function Navbar() {
       {/* Mobile menu dropdown */}
       {open && (
         <div className="sm:hidden border-t border-warm-200 bg-white/95 px-4 pt-3 pb-4 space-y-2">
-          <Link
-            to="/dashboard"
-            onClick={() => setOpen(false)}
-            className="block px-3 py-2 rounded-lg text-sm font-semibold text-navy-800 hover:bg-warm-100"
-          >
-            Dashboard
-          </Link>
           <Link
             to="/tasks"
             onClick={() => setOpen(false)}

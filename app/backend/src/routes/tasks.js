@@ -13,9 +13,12 @@ import {
 import { db } from "../db/index.js";
 import { tasks, users } from "../db/schema.js";
 import { authenticate } from "../middleware/auth.js";
+import { alias } from "drizzle-orm/pg-core";
 
 const router = Router();
 router.use(authenticate);
+
+const creators = alias(users, "creators");
 
 /** Condition that scopes queries to the current user's own tasks. */
 function ownTasks(userId) {
@@ -83,9 +86,12 @@ router.get("/", async (req, res, next) => {
         createdAt: tasks.createdAt,
         updatedAt: tasks.updatedAt,
         assigneeName: users.name,
+        creatorName: creators.name,
+        creatorRole: creators.role,
       })
       .from(tasks)
       .leftJoin(users, eq(tasks.assigneeId, users.id))
+      .leftJoin(creators, eq(tasks.createdBy, creators.id))
       .where(condition)
       .orderBy(desc(tasks.createdAt));
 

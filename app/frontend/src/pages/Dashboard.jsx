@@ -1,201 +1,1790 @@
-import { useState, useEffect } from "react";
-import { Link } from "react-router-dom";
+import { useState, useEffect, useRef } from "react";
+import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 
 export default function Dashboard() {
-  const { user } = useAuth();
-  const [stats, setStats] = useState(null);
+  const { user, logout } = useAuth();
+  const navigate = useNavigate();
+
+  // Tasks and raw data
+  const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
+  // UI state
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [priorityFilter, setPriorityFilter] = useState("all");
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [dueFilter, setDueFilter] = useState("all");
+  const [sortBy, setSortBy] = useState("smart");
+  const [viewMode, setViewMode] = useState("list"); // 'list' | 'grid'
+  const [openMenuId, setOpenMenuId] = useState(null);
+
+  // Quick add input
+  const [quickTitle, setQuickTitle] = useState("");
+
+  // Create Task Modal
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [createForm, setCreateForm] = useState({
+    title: "",
+    description: "",
+    category: "Product",
+    priority: "Medium",
+    dueDate: new Date(Date.now() + 86400000).toISOString().split("T")[0],
+    status: "Pending",
+  });
+
+  // Edit / Details Drawer
+  const [activeDrawerTask, setActiveDrawerTask] = useState(null);
+  const [drawerForm, setDrawerForm] = useState({
+    title: "",
+    description: "",
+    category: "Product",
+    priority: "Medium",
+    dueDate: "",
+    status: "Pending",
+    notes: "",
+  });
+
+  // Delete modal
+  const [deleteModalTaskId, setDeleteModalTaskId] = useState(null);
+
+  // Toast notification
+  const [toastMessage, setToastMessage] = useState("");
+  const [toastVisible, setToastVisible] = useState(false);
+  const toastTimeoutRef = useRef(null);
+
+  const showToast = (msg) => {
+    setToastMessage(msg);
+    setToastVisible(true);
+    if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+    toastTimeoutRef.current = setTimeout(() => {
+      setToastVisible(false);
+    }, 2500);
+  };
+
+  // Convert DB tasks to Stitch format
+  const mapFromDb = (dbTask) => {
+    // Map status: todo -> Pending, in_progress -> In Progress, done -> Completed
+    let st = "Pending";
+    if (dbTask.status === "in_progress") st = "In Progress";
+    else if (dbTask.status === "done") st = "Completed";
+
+    // Map priority: low -> Low, medium -> Medium, high -> High
+    let pr = "Medium";
+    if (dbTask.priority === "low") pr = "Low";
+    else if (dbTask.priority === "high") pr = "High";
+    else if (dbTask.priority === "urgent") pr = "Urgent";
+
+    const due = dbTask.dueDate ? dbTask.dueDate.split("T")[0] : "";
+    const created = dbTask.createdAt ? dbTask.createdAt.split("T")[0] : "2026-11-26";
+    const updated = dbTask.updatedAt ? dbTask.updatedAt.split("T")[0] : created;
+
+    // A task is admin-assigned if it was created by an admin (or by someone other than the current user)
+    const isAdminAssigned = Boolean(
+      dbTask.isAdmin ||
+      dbTask.assignedByAdmin ||
+      (dbTask.creatorRole === "admin" && dbTask.createdBy !== user?.id) ||
+      (dbTask.createdBy && user?.id && dbTask.createdBy !== user?.id)
+    );
+
+    const assignerName = dbTask.creatorName || dbTask.assigneeName || "Marcus Chen";
+
+    return {
+      id: dbTask.id,
+      title: dbTask.title || "",
+      description: dbTask.description || "",
+      category: dbTask.category || "Product",
+      priority: pr,
+      dueDate: due,
+      status: st,
+      isAdmin: isAdminAssigned,
+      assignedBy: assignerName,
+      createdBy: dbTask.createdBy,
+      notes: dbTask.notes || "",
+      createdAt: created,
+      modifiedAt: updated,
+    };
+  };
+
+  // Convert Stitch format to DB payload
+  const mapToDb = (stTask) => {
+    let dbStatus = "todo";
+    if (stTask.status === "In Progress") dbStatus = "in_progress";
+    else if (stTask.status === "Completed") dbStatus = "done";
+
+    let dbPriority = "medium";
+    if (stTask.priority === "Low") dbPriority = "low";
+    else if (stTask.priority === "High" || stTask.priority === "Urgent") dbPriority = "high";
+
+    return {
+      title: stTask.title,
+      description: stTask.description || null,
+      status: dbStatus,
+      priority: dbPriority,
+      dueDate: stTask.dueDate || null,
+      assigneeId: user?.id || null,
+    };
+  };
+
+  const loadData = async () => {
+    try {
+      const res = await api.get("/api/tasks");
+      const mapped = (res.tasks || []).map(mapFromDb);
+      setTasks(mapped);
+    } catch (err) {
+      setError(err.message || "Failed to load tasks");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
-    api
-      .get("/api/tasks/stats")
-      .then(setStats)
-      .catch((err) => setError(err.message))
-      .finally(() => setLoading(false));
+    loadData();
+    const handleOutsideClick = () => setOpenMenuId(null);
+    window.addEventListener("click", handleOutsideClick);
+    return () => window.removeEventListener("click", handleOutsideClick);
   }, []);
 
-  if (loading)
+  // Dynamic date helpers
+  const now = new Date();
+  const TODAY = now.toISOString().split("T")[0];
+  const tomorrowDate = new Date(now);
+  tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+  const TOMORROW = tomorrowDate.toISOString().split("T")[0];
+
+  const fullDateFormatted = now.toLocaleDateString("en-US", {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  });
+
+  const headerDateFormatted = now.toLocaleDateString("en-US", {
+    weekday: "long",
+    month: "short",
+    day: "numeric",
+  });
+
+  const isOverdue = (task) => {
+    return task.status !== "Completed" && task.status !== "Postponed" && task.dueDate && task.dueDate < TODAY;
+  };
+
+  const getDisplayStatus = (task) => {
+    return isOverdue(task) ? "Overdue" : task.status;
+  };
+
+  const formatDueDate = (dateStr) => {
+    if (!dateStr) return "No Due Date";
+    if (dateStr === TODAY) return "Due Today";
+    if (dateStr === TOMORROW) return "Tomorrow";
+    try {
+      const d = new Date(dateStr + "T00:00:00");
+      return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    } catch {
+      return dateStr;
+    }
+  };
+
+  const getPriorityDotClass = (priority) => {
+    if (priority === "Urgent") return "bg-error-dot";
+    if (priority === "High") return "bg-warning-dot";
+    if (priority === "Medium") return "bg-apple-blue";
+    return "bg-light-on-surface-subtle";
+  };
+
+  const renderStatusBadge = (status) => {
+    if (status === "Completed") {
+      return (
+        <span className="inline-flex items-center px-gutter-sm py-0.5 rounded-sm bg-success-bg text-success-text font-label text-label-md whitespace-nowrap">
+          Completed
+        </span>
+      );
+    }
+    if (status === "Overdue") {
+      return (
+        <span className="inline-flex items-center px-gutter-sm py-0.5 rounded-sm bg-error-bg text-error-text font-label text-label-md whitespace-nowrap">
+          Overdue
+        </span>
+      );
+    }
+    if (status === "In Progress") {
+      return (
+        <span className="inline-flex items-center px-gutter-sm py-0.5 rounded-sm bg-primary-tint text-primary-text font-label text-label-md whitespace-nowrap">
+          In Progress
+        </span>
+      );
+    }
+    if (status === "Postponed") {
+      return (
+        <span className="inline-flex items-center px-gutter-sm py-0.5 rounded-sm bg-warning-bg text-warning-text font-label text-label-md whitespace-nowrap">
+          Postponed
+        </span>
+      );
+    }
     return (
-      <div className="flex flex-col items-center justify-center py-24 space-y-3">
-        <div className="animate-spin rounded-full h-10 w-10 border-2 border-warm-300 border-t-coral-500" />
-        <span className="text-xs text-navy-500 font-medium tracking-wide">
-          Loading metrics & tasks…
-        </span>
-      </div>
+      <span className="inline-flex items-center px-gutter-sm py-0.5 rounded-sm bg-light-surface-hover text-light-on-surface-subtle font-label text-label-md whitespace-nowrap">
+        Pending
+      </span>
     );
+  };
 
-  if (error)
-    return (
-      <div className="bg-coral-50 text-coral-800 p-4 rounded-xl border border-coral-200 text-sm font-medium">
-        {error}
-      </div>
+  // Actions
+  const toggleTaskComplete = async (taskId, e) => {
+    if (e) e.stopPropagation();
+    const task = tasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const nextStatus = task.status === "Completed" ? "Pending" : "Completed";
+    const updated = { ...task, status: nextStatus, modifiedAt: TODAY };
+
+    setTasks((prev) => prev.map((t) => (t.id === taskId ? updated : t)));
+    showToast(nextStatus === "Completed" ? "Task marked as completed" : "Task reopened");
+
+    try {
+      await api.put(`/api/tasks/${taskId}`, mapToDb(updated));
+    } catch (err) {
+      showToast("Sync error: " + err.message);
+      loadData();
+    }
+  };
+
+  const setTaskStatus = async (taskId, newStatus) => {
+    const task = tasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const updated = { ...task, status: newStatus, modifiedAt: TODAY };
+    setTasks((prev) => prev.map((t) => (t.id === taskId ? updated : t)));
+    setOpenMenuId(null);
+    showToast(`Status updated to ${newStatus}`);
+
+    try {
+      await api.put(`/api/tasks/${taskId}`, mapToDb(updated));
+    } catch (err) {
+      showToast("Sync error: " + err.message);
+      loadData();
+    }
+  };
+
+  const postponeTask = async (taskId) => {
+    const task = tasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const updated = { ...task, status: "Postponed", dueDate: "2026-12-03", modifiedAt: TODAY };
+    setTasks((prev) => prev.map((t) => (t.id === taskId ? updated : t)));
+    setOpenMenuId(null);
+    showToast("Task postponed to Dec 3");
+
+    try {
+      await api.put(`/api/tasks/${taskId}`, mapToDb(updated));
+    } catch (err) {
+      showToast("Sync error: " + err.message);
+      loadData();
+    }
+  };
+
+  const handleQuickAdd = async (e) => {
+    e.preventDefault();
+    const title = quickTitle.trim();
+    if (!title) return;
+
+    const optimistic = {
+      id: "temp-" + Date.now(),
+      title,
+      description: "Added via quick add.",
+      category: "Product",
+      priority: "Medium",
+      dueDate: TODAY,
+      status: "Pending",
+      isAdmin: false,
+      notes: "",
+      createdAt: TODAY,
+      modifiedAt: TODAY,
+    };
+
+    setTasks((prev) => [optimistic, ...prev]);
+    setQuickTitle("");
+    showToast("Task added to list");
+
+    try {
+      const res = await api.post("/api/tasks", {
+        title,
+        description: "Added via quick add.",
+        priority: "medium",
+        status: "todo",
+        dueDate: TODAY,
+        assigneeId: user?.id || null,
+      });
+      if (res.task) {
+        setTasks((prev) => prev.map((t) => (t.id === optimistic.id ? mapFromDb(res.task) : t)));
+      }
+    } catch (err) {
+      showToast("Failed to save: " + err.message);
+      loadData();
+    }
+  };
+
+  const handleCreateSubmit = async (e) => {
+    e.preventDefault();
+    if (!createForm.title.trim()) return;
+
+    const optimistic = {
+      id: "temp-" + Date.now(),
+      title: createForm.title.trim(),
+      description: createForm.description.trim() || "No description provided.",
+      category: createForm.category.trim() || "Product",
+      priority: createForm.priority,
+      dueDate: createForm.dueDate || TODAY,
+      status: createForm.status,
+      isAdmin: false,
+      notes: "",
+      createdAt: TODAY,
+      modifiedAt: TODAY,
+    };
+
+    setTasks((prev) => [optimistic, ...prev]);
+    setCreateModalOpen(false);
+    showToast("New task created");
+
+    try {
+      const res = await api.post("/api/tasks", mapToDb(optimistic));
+      if (res.task) {
+        setTasks((prev) => prev.map((t) => (t.id === optimistic.id ? mapFromDb(res.task) : t)));
+      }
+    } catch (err) {
+      showToast("Failed to create task: " + err.message);
+      loadData();
+    }
+  };
+
+  const openDrawer = (task) => {
+    setActiveDrawerTask(task);
+    setDrawerForm({
+      title: task.title,
+      description: task.description || "",
+      category: task.category || "Product",
+      priority: task.priority || "Medium",
+      dueDate: task.dueDate || "",
+      status: task.status || "Pending",
+      notes: task.notes || "",
+    });
+    setOpenMenuId(null);
+  };
+
+  const closeDrawer = () => {
+    setActiveDrawerTask(null);
+  };
+
+  const saveDrawerChanges = async (e) => {
+    e.preventDefault();
+    if (!activeDrawerTask) return;
+
+    const updated = {
+      ...activeDrawerTask,
+      ...(!activeDrawerTask.isAdmin
+        ? {
+            title: drawerForm.title.trim(),
+            description: drawerForm.description.trim(),
+            category: drawerForm.category.trim() || "General",
+            priority: drawerForm.priority,
+            dueDate: drawerForm.dueDate,
+          }
+        : {}),
+      status: drawerForm.status,
+      notes: drawerForm.notes.trim(),
+      modifiedAt: TODAY,
+    };
+
+    setTasks((prev) => prev.map((t) => (t.id === activeDrawerTask.id ? updated : t)));
+    closeDrawer();
+    showToast("Changes saved");
+
+    try {
+      await api.put(`/api/tasks/${activeDrawerTask.id}`, mapToDb(updated));
+    } catch (err) {
+      showToast("Sync error: " + err.message);
+      loadData();
+    }
+  };
+
+  const confirmDeleteTask = async () => {
+    if (!deleteModalTaskId) return;
+    const idToDelete = deleteModalTaskId;
+    setTasks((prev) => prev.filter((t) => t.id !== idToDelete));
+    setDeleteModalTaskId(null);
+    showToast("Task deleted");
+
+    try {
+      await api.delete(`/api/tasks/${idToDelete}`);
+    } catch (err) {
+      showToast("Delete failed: " + err.message);
+      loadData();
+    }
+  };
+
+  const scrollToSection = (id) => {
+    const el = document.getElementById(id);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  const filterByNav = (target) => {
+    if (target === "Completed" || target === "Postponed") {
+      setStatusFilter(target);
+      scrollToSection("my-tasks-section");
+    } else if (target === "my-tasks") {
+      setStatusFilter("all");
+      scrollToSection("my-tasks-section");
+    } else if (target === "admin-only") {
+      scrollToSection("admin-assigned-section");
+    }
+  };
+
+  // Calculations
+  const total = tasks.length;
+  const completed = tasks.filter((t) => t.status === "Completed").length;
+  const overdue = tasks.filter((t) => isOverdue(t)).length;
+  const pending = tasks.filter((t) => getDisplayStatus(t) === "Pending").length;
+  const inProgress = tasks.filter((t) => getDisplayStatus(t) === "In Progress").length;
+  const postponed = tasks.filter((t) => getDisplayStatus(t) === "Postponed").length;
+  const adminTasksCount = tasks.filter((t) => t.isAdmin).length;
+  const myTasksCount = tasks.length;
+
+  const adminTasks = tasks.filter((t) => t.isAdmin);
+
+  // Filter My Tasks — includes all user tasks including admin-assigned ones
+  let filteredMyTasks = [...tasks];
+  if (searchQuery.trim()) {
+    const q = searchQuery.toLowerCase();
+    filteredMyTasks = filteredMyTasks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        t.category.toLowerCase().includes(q)
     );
+  }
+  if (statusFilter !== "all") {
+    filteredMyTasks = filteredMyTasks.filter((t) => getDisplayStatus(t) === statusFilter);
+  }
+  if (priorityFilter !== "all") {
+    filteredMyTasks = filteredMyTasks.filter((t) => t.priority === priorityFilter);
+  }
+  if (categoryFilter !== "all") {
+    filteredMyTasks = filteredMyTasks.filter((t) => t.category === categoryFilter);
+  }
+  if (dueFilter === "overdue") {
+    filteredMyTasks = filteredMyTasks.filter((t) => isOverdue(t));
+  } else if (dueFilter === "today") {
+    filteredMyTasks = filteredMyTasks.filter((t) => t.dueDate === TODAY);
+  } else if (dueFilter === "week") {
+    filteredMyTasks = filteredMyTasks.filter((t) => t.dueDate >= TODAY && t.dueDate <= "2026-12-06");
+  }
+
+  const pWeight = { Urgent: 0, High: 1, Medium: 2, Low: 3 };
+  filteredMyTasks.sort((a, b) => {
+    if (sortBy === "smart") {
+      const aDone = a.status === "Completed" ? 1 : 0;
+      const bDone = b.status === "Completed" ? 1 : 0;
+      if (aDone !== bDone) return aDone - bDone;
+      const aOver = isOverdue(a) ? 0 : 1;
+      const bOver = isOverdue(b) ? 0 : 1;
+      if (aOver !== bOver) return aOver - bOver;
+      if (pWeight[a.priority] !== pWeight[b.priority]) return pWeight[a.priority] - pWeight[b.priority];
+      return (a.dueDate || "").localeCompare(b.dueDate || "");
+    }
+    if (sortBy === "due") return (a.dueDate || "").localeCompare(b.dueDate || "");
+    if (sortBy === "priority") return pWeight[a.priority] - pWeight[b.priority];
+    if (sortBy === "created") return (b.createdAt || "").localeCompare(a.createdAt || "");
+    if (sortBy === "alpha") return a.title.localeCompare(b.title);
+    return 0;
+  });
+
+  const categories = [...new Set(tasks.map((t) => t.category).filter(Boolean))];
 
   return (
-    <div className="space-y-8">
-      {/* ── Welcome Banner ───────────────────────────────────────────────── */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-6 border-b border-warm-200 gap-4">
-        <div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-navy-950 tracking-tight">
-            Dashboard
-          </h1>
-          <p className="text-sm text-navy-600 mt-1">
-            Welcome back, <span className="font-semibold text-navy-900">{user?.name}</span>. Here is your operational overview.
-          </p>
-        </div>
-        <div className="flex items-center space-x-3">
-          <Link
-            to="/tasks"
-            className="inline-flex items-center space-x-2 px-4 py-2.5 rounded-xl bg-coral-500 hover:bg-coral-600 text-white text-sm font-semibold shadow-coral hover:shadow-warm-md transition-all transform hover:-translate-y-0.5"
-          >
-            <span>Manage Tasks</span>
-            <span>→</span>
-          </Link>
-        </div>
-      </div>
-
-      {/* ── Overview Metric Cards ────────────────────────────────────────── */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-        <Card
-          label="Total Tasks"
-          value={stats.total}
-          subtitle="All recorded items"
-          accent="bg-navy-900 text-white"
-          badgeColor="text-navy-900"
-        />
-        <Card
-          label="In Progress"
-          value={stats.byStatus.in_progress}
-          subtitle="Currently active"
-          accent="bg-coral-500 text-white"
-          badgeColor="text-coral-600"
-        />
-        <Card
-          label="Completed"
-          value={stats.byStatus.done}
-          subtitle="Successfully delivered"
-          accent="bg-emerald-600 text-white"
-          badgeColor="text-emerald-600"
-        />
-        <Card
-          label="Overdue"
-          value={stats.overdue}
-          subtitle="Needs immediate attention"
-          accent="bg-coral-600 text-white"
-          badgeColor="text-coral-700"
-        />
-      </div>
-
-      {/* ── Visual Breakdown Sections ────────────────────────────────────── */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <Section title="Tasks by Status" badge="Real-time">
-          <Bar
-            label="To Do"
-            value={stats.byStatus.todo}
-            total={stats.total}
-            color="bg-warm-400"
+    <div className="bg-light-surface text-light-on-surface font-body antialiased selection:bg-primary-tint selection:text-primary-text min-h-screen">
+      <div className="min-h-screen flex flex-col lg:flex-row">
+        {/* Mobile/Tablet Sidebar Backdrop */}
+        {mobileSidebarOpen && (
+          <div
+            id="sidebar-backdrop"
+            className="fixed inset-0 bg-light-on-surface/20 z-30 lg:hidden"
+            onClick={() => setMobileSidebarOpen(false)}
           />
-          <Bar
-            label="In Progress"
-            value={stats.byStatus.in_progress}
-            total={stats.total}
-            color="bg-coral-500"
-          />
-          <Bar
-            label="Done"
-            value={stats.byStatus.done}
-            total={stats.total}
-            color="bg-emerald-500"
-          />
-        </Section>
-
-        <Section title="Tasks by Priority" badge="Distribution">
-          <Bar
-            label="High"
-            value={stats.byPriority.high}
-            total={stats.total}
-            color="bg-coral-600"
-          />
-          <Bar
-            label="Medium"
-            value={stats.byPriority.medium}
-            total={stats.total}
-            color="bg-amber-400"
-          />
-          <Bar
-            label="Low"
-            value={stats.byPriority.low}
-            total={stats.total}
-            color="bg-navy-400"
-          />
-        </Section>
-      </div>
-    </div>
-  );
-}
-
-/* ── Subcomponents ─────────────────────────────────────────────────────────── */
-
-function Card({ label, value, subtitle, accent, badgeColor }) {
-  return (
-    <div className="bg-white rounded-2xl p-6 shadow-warm border border-warm-200/90 hover:shadow-warm-md transition-all flex flex-col justify-between">
-      <div className="flex items-center justify-between">
-        <span className="text-xs font-bold uppercase tracking-wider text-navy-500">
-          {label}
-        </span>
-        <div className={`w-8 h-8 rounded-lg flex items-center justify-center font-bold text-sm ${accent} shadow-sm`}>
-          #
-        </div>
-      </div>
-      <div className="mt-4">
-        <span className={`text-3xl font-extrabold tracking-tight ${badgeColor}`}>
-          {value}
-        </span>
-        <span className="text-xs text-navy-400 block mt-1 font-medium">
-          {subtitle}
-        </span>
-      </div>
-    </div>
-  );
-}
-
-function Section({ title, badge, children }) {
-  return (
-    <div className="bg-white p-6 sm:p-7 rounded-2xl shadow-warm border border-warm-200/90">
-      <div className="flex items-center justify-between mb-5">
-        <h2 className="text-base font-bold text-navy-950 tracking-tight">
-          {title}
-        </h2>
-        {badge && (
-          <span className="text-[11px] font-semibold text-navy-500 bg-warm-100 px-2.5 py-0.5 rounded-full border border-warm-200">
-            {badge}
-          </span>
         )}
-      </div>
-      <div className="space-y-4">{children}</div>
-    </div>
-  );
-}
 
-function Bar({ label, value, total, color }) {
-  const pct = total > 0 ? Math.round((value / total) * 100) : 0;
-  return (
-    <div>
-      <div className="flex justify-between text-xs font-semibold mb-1.5">
-        <span className="text-navy-700">{label}</span>
-        <div className="space-x-1.5">
-          <span className="text-navy-900 font-bold">{value}</span>
-          <span className="text-warm-400 text-[10px]">({pct}%)</span>
+        {/* Left Sidebar */}
+        <aside
+          id="app-sidebar"
+          className={`fixed lg:sticky top-0 left-0 z-40 h-screen w-60 bg-light-surface-card border-r border-border-subtle flex flex-col justify-between px-gutter-lg py-gutter-xl transition-transform duration-surface-enter ease-surface-enter ${
+            mobileSidebarOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
+          }`}
+        >
+          <div className="flex flex-col gap-gutter-xl overflow-y-auto">
+            {/* Brand Logo */}
+            <div className="flex items-center justify-between px-gutter-sm">
+              <div className="flex items-center gap-gutter-md">
+                <div className="w-8 h-8 rounded bg-primary flex items-center justify-center text-on-primary">
+                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                    check_circle
+                  </span>
+                </div>
+                <span data-design-text-token="title-md" className="font-title text-title-md text-light-on-surface tracking-tight">
+                  TaskManager
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-label="Close sidebar"
+                onClick={() => setMobileSidebarOpen(false)}
+                className="lg:hidden inline-flex items-center justify-center w-8 h-8 rounded text-light-on-surface-subtle hover:bg-light-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  close
+                </span>
+              </button>
+            </div>
+
+            {/* Primary Navigation */}
+            <nav aria-label="Main menu">
+              <ul className="flex flex-col gap-gutter-xs">
+                <li>
+                  <a
+                    href="#dashboard"
+                    onClick={() => {
+                      scrollToSection("dashboard-top");
+                      setMobileSidebarOpen(false);
+                    }}
+                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded bg-primary-tint text-primary-text transition-colors duration-state-change ease-state-change"
+                  >
+                    <span className="flex items-center gap-gutter-md min-w-0">
+                      <span className="material-symbols-outlined text-[18px] text-apple-blue flex-shrink-0" aria-hidden="true">
+                        dashboard
+                      </span>
+                      <span className="font-label text-label-lg truncate">Dashboard</span>
+                    </span>
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="#all-tasks"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setStatusFilter("all");
+                      scrollToSection("my-tasks-section");
+                      setMobileSidebarOpen(false);
+                    }}
+                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
+                  >
+                    <span className="flex items-center gap-gutter-md min-w-0">
+                      <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
+                        format_list_bulleted
+                      </span>
+                      <span className="font-label text-label-lg truncate">All Tasks</span>
+                    </span>
+                    <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums flex-shrink-0">
+                      {total}
+                    </span>
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="#my-tasks"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      filterByNav("my-tasks");
+                      setMobileSidebarOpen(false);
+                    }}
+                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
+                  >
+                    <span className="flex items-center gap-gutter-md min-w-0">
+                      <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
+                        task_alt
+                      </span>
+                      <span className="font-label text-label-lg truncate">My Tasks</span>
+                    </span>
+                    <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums flex-shrink-0">
+                      {myTasksCount}
+                    </span>
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="#admin-assigned"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      scrollToSection("admin-assigned-section");
+                      setMobileSidebarOpen(false);
+                    }}
+                    className="flex items-center justify-between gap-gutter-sm px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
+                  >
+                    <span className="flex items-center gap-gutter-md min-w-0">
+                      <span className="material-symbols-outlined text-[18px] text-admin-indigo flex-shrink-0" aria-hidden="true">
+                        admin_panel_settings
+                      </span>
+                      <span className="font-label text-label-lg truncate">Admin Assigned</span>
+                    </span>
+                    <span className="font-label text-label-md text-admin-text bg-admin-tint px-gutter-sm py-0.5 rounded-sm tabular-nums flex-shrink-0">
+                      {adminTasksCount}
+                    </span>
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="#completed"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      filterByNav("Completed");
+                      setMobileSidebarOpen(false);
+                    }}
+                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
+                  >
+                    <span className="flex items-center gap-gutter-md min-w-0">
+                      <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
+                        done_all
+                      </span>
+                      <span className="font-label text-label-lg truncate">Completed</span>
+                    </span>
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="#postponed"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      filterByNav("Postponed");
+                      setMobileSidebarOpen(false);
+                    }}
+                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
+                  >
+                    <span className="flex items-center gap-gutter-md min-w-0">
+                      <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
+                        schedule
+                      </span>
+                      <span className="font-label text-label-lg truncate">Postponed</span>
+                    </span>
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="#categories"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      scrollToSection("distribution-section");
+                      setMobileSidebarOpen(false);
+                    }}
+                    className="flex items-center justify-between gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change"
+                  >
+                    <span className="flex items-center gap-gutter-md min-w-0">
+                      <span className="material-symbols-outlined text-[18px] flex-shrink-0" aria-hidden="true">
+                        folder_open
+                      </span>
+                      <span className="font-label text-label-lg truncate">Categories</span>
+                    </span>
+                  </a>
+                </li>
+              </ul>
+            </nav>
+          </div>
+
+          {/* Bottom Settings & User Profile */}
+          <div className="flex flex-col gap-gutter-md pt-gutter-lg border-t border-border-subtle">
+            <button
+              type="button"
+              onClick={() => {
+                logout();
+                navigate("/login");
+              }}
+              className="flex items-center gap-gutter-md px-gutter-md py-gutter-sm rounded text-light-on-surface-subtle hover:text-error-text hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change text-left"
+            >
+              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                logout
+              </span>
+              <span className="font-label text-label-lg">Sign Out</span>
+            </button>
+
+            <div className="flex items-center gap-gutter-md px-gutter-sm py-gutter-xs">
+              <div className="w-9 h-9 rounded-full bg-light-surface-hover border border-border-subtle flex items-center justify-center text-light-on-surface-subtle flex-shrink-0">
+                <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                  person
+                </span>
+              </div>
+              <div className="flex flex-col min-w-0">
+                <span className="font-label text-label-lg text-light-on-surface truncate">
+                  {user?.name || "User"}
+                </span>
+                <span className="font-body text-body-sm text-light-on-surface-subtle truncate capitalize">
+                  {user?.role ? `${user.role} Member` : "Team Member"}
+                </span>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        {/* Main Content Shell */}
+        <div id="dashboard-top" className="flex-1 flex flex-col min-w-0">
+          {/* Minimal Top Header */}
+          <header className="sticky top-0 z-20 bg-light-surface border-b border-border-subtle px-gutter-lg sm:px-gutter-xl lg:px-page-margin py-gutter-md">
+            <div className="max-w-7xl mx-auto flex items-center justify-between gap-gutter-lg">
+              <div className="flex items-center gap-gutter-md min-w-0">
+                <button
+                  type="button"
+                  aria-label="Open menu"
+                  onClick={() => setMobileSidebarOpen(true)}
+                  className="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded bg-light-surface-card border border-border-subtle text-light-on-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                    menu
+                  </span>
+                </button>
+                <div className="flex items-baseline gap-gutter-md min-w-0">
+                  <h1 className="font-title text-title-md text-light-on-surface">Dashboard</h1>
+                  <span className="hidden sm:inline text-border-strong">/</span>
+                  <span className="hidden sm:inline font-body text-body-sm text-light-on-surface-subtle tabular-nums">
+                    {headerDateFormatted}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-gutter-md">
+                {/* Global Search */}
+                <div className="relative hidden md:block w-64">
+                  <span
+                    className="material-symbols-outlined text-[18px] text-light-on-surface-subtle absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  >
+                    search
+                  </span>
+                  <input
+                    type="search"
+                    placeholder="Search tasks..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="w-full pl-9 pr-3 py-1.5 rounded bg-light-surface-card border border-border-subtle font-body text-body-sm text-light-on-surface placeholder:text-light-on-surface-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                  />
+                </div>
+
+                {/* Prominent + New Task Button */}
+                <button
+                  type="button"
+                  onClick={() => setCreateModalOpen(true)}
+                  className="inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary hover:bg-primary-text transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue focus-visible:ring-offset-2"
+                >
+                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                    add
+                  </span>
+                  <span className="font-label text-label-lg whitespace-nowrap">New Task</span>
+                </button>
+              </div>
+            </div>
+          </header>
+
+          {/* Main Workspace */}
+          <main className="flex-1 px-gutter-lg sm:px-gutter-xl lg:px-page-margin pt-gutter-xl pb-24">
+            <div className="max-w-7xl mx-auto flex flex-col gap-section">
+              {/* A. Welcome Section */}
+              <section aria-label="Welcome overview" className="flex flex-col sm:flex-row sm:items-end justify-between gap-gutter-lg">
+                <div className="flex flex-col gap-gutter-xs">
+                  <p className="font-label text-label-md text-light-on-surface-subtle uppercase tracking-wider tabular-nums">
+                    {fullDateFormatted}
+                  </p>
+                  <h2 className="font-headline text-headline-lg text-light-on-surface text-balance">
+                    Good morning, {user?.name?.split(" ")[0] || "Elena"}
+                  </h2>
+                  <p className="font-body text-body-md text-light-on-surface-subtle text-pretty">
+                    Here's your productivity overview for today.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCreateModalOpen(true)}
+                  className="self-start sm:self-auto inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-sm rounded bg-light-surface-card text-light-on-surface border border-border-subtle hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue"
+                >
+                  <span className="material-symbols-outlined text-[18px] text-apple-blue" aria-hidden="true">
+                    add_circle
+                  </span>
+                  <span className="font-label text-label-lg whitespace-nowrap">Create Task</span>
+                </button>
+              </section>
+
+              {/* B. Task Overview Cards */}
+              <section aria-label="Task statistics" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-gutter-lg items-stretch">
+                {/* Card 1: Total Tasks */}
+                <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
+                  <header className="flex items-center justify-between gap-gutter-sm">
+                    <h3 className="font-label text-label-lg text-light-on-surface-subtle">Total Tasks</h3>
+                    <span className="material-symbols-outlined text-[18px] text-light-on-surface-subtle" aria-hidden="true">
+                      checklist
+                    </span>
+                  </header>
+                  <div className="flex flex-col gap-gutter-xs">
+                    <p className="font-display text-display-lg text-light-on-surface tabular-nums">{total}</p>
+                    <p className="font-body text-body-sm text-light-on-surface-subtle">Across all categories</p>
+                  </div>
+                </article>
+
+                {/* Card 2: Pending Tasks */}
+                <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
+                  <header className="flex items-center justify-between gap-gutter-sm">
+                    <h3 className="font-label text-label-lg text-light-on-surface-subtle">Pending Tasks</h3>
+                    <span className="material-symbols-outlined text-[18px] text-apple-blue" aria-hidden="true">
+                      pending_actions
+                    </span>
+                  </header>
+                  <div className="flex flex-col gap-gutter-sm">
+                    <div className="flex items-center justify-between gap-gutter-sm">
+                      <p className="font-display text-display-lg text-light-on-surface tabular-nums">{pending}</p>
+                      <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums">
+                        {total ? `${Math.round((pending / total) * 100)}% of total` : "0%"}
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-light-surface-hover overflow-hidden">
+                      <div
+                        className="h-full bg-apple-blue rounded-full transition-all duration-300"
+                        style={{ width: `${total ? Math.round((pending / total) * 100) : 0}%` }}
+                      />
+                    </div>
+                  </div>
+                </article>
+
+                {/* Card 3: Completed Tasks */}
+                <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
+                  <header className="flex items-center justify-between gap-gutter-sm">
+                    <h3 className="font-label text-label-lg text-light-on-surface-subtle">Completed Tasks</h3>
+                    <span className="inline-flex items-center justify-center w-6 h-6 rounded-sm bg-success-bg text-success-text">
+                      <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                        check
+                      </span>
+                    </span>
+                  </header>
+                  <div className="flex flex-col gap-gutter-xs">
+                    <div className="flex items-center justify-between gap-gutter-sm">
+                      <p className="font-display text-display-lg text-light-on-surface tabular-nums">{completed}</p>
+                      <span className="font-label text-label-md text-success-text bg-success-bg px-gutter-sm py-0.5 rounded-sm tabular-nums whitespace-nowrap">
+                        {total ? `${Math.round((completed / total) * 100)}% done` : "0% done"}
+                      </span>
+                    </div>
+                    <p className="font-body text-body-sm text-light-on-surface-subtle">Steady completion pace</p>
+                  </div>
+                </article>
+
+                {/* Card 4: Overdue Tasks */}
+                <article className="h-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md">
+                  <header className="flex items-center justify-between gap-gutter-sm">
+                    <h3 className="font-label text-label-lg text-light-on-surface-subtle">Overdue Tasks</h3>
+                    <span className="inline-flex items-center justify-center w-6 h-6 rounded-sm bg-error-bg text-error-text">
+                      <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                        priority_high
+                      </span>
+                    </span>
+                  </header>
+                  <div className="flex flex-col gap-gutter-xs">
+                    <p className="font-display text-display-lg text-error-text tabular-nums">{overdue}</p>
+                    <p className="font-body text-body-sm text-light-on-surface-subtle">
+                      {overdue === 1 ? "1 task requires attention" : `${overdue} tasks require attention`}
+                    </p>
+                  </div>
+                </article>
+              </section>
+
+              {/* C. Task Distribution / Productivity Overview */}
+              <section id="distribution-section" aria-label="Task distribution" className="grid grid-cols-1 lg:grid-cols-2 gap-gutter-xl items-stretch">
+                {/* Left: Tasks by Status */}
+                <article className="bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
+                  <header className="flex items-center justify-between gap-gutter-md">
+                    <div className="min-w-0">
+                      <h3 className="font-headline text-headline-md text-light-on-surface">Tasks by Status</h3>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle text-pretty">Distribution across workflow states</p>
+                    </div>
+                    <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums whitespace-nowrap flex-shrink-0">
+                      {total} total
+                    </span>
+                  </header>
+                  <div className="flex flex-col gap-gutter-md">
+                    {[
+                      { label: "Pending", count: pending, color: "bg-light-on-surface-subtle" },
+                      { label: "In Progress", count: inProgress, color: "bg-apple-blue" },
+                      { label: "Completed", count: completed, color: "bg-success-dot" },
+                      { label: "Postponed", count: postponed, color: "bg-warning-dot" },
+                      { label: "Overdue", count: overdue, color: "bg-error-dot" },
+                    ].map((row) => {
+                      const pct = total ? Math.round((row.count / total) * 100) : 0;
+                      return (
+                        <div key={row.label} className="flex flex-col gap-gutter-xs">
+                          <div className="flex items-center justify-between">
+                            <span className="font-label text-label-md text-light-on-surface">{row.label}</span>
+                            <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums">
+                              {row.count} ({pct}%)
+                            </span>
+                          </div>
+                          <div className="w-full h-2 rounded-full bg-light-surface-hover overflow-hidden">
+                            <div className={`h-full ${row.color} rounded-full transition-all duration-300`} style={{ width: `${pct}%` }} />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </article>
+
+                {/* Right: Tasks by Priority & Categories */}
+                <article className="bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-lg">
+                  <header className="flex items-center justify-between gap-gutter-md">
+                    <div>
+                      <h3 className="font-headline text-headline-md text-light-on-surface">Tasks by Priority</h3>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle">Urgency breakdown and category counts</p>
+                    </div>
+                  </header>
+                  <div className="grid grid-cols-2 gap-gutter-md">
+                    {[
+                      { name: "Urgent", dot: "bg-error-dot" },
+                      { name: "High", dot: "bg-warning-dot" },
+                      { name: "Medium", dot: "bg-apple-blue" },
+                      { name: "Low", dot: "bg-light-on-surface-subtle" },
+                    ].map((p) => {
+                      const count = tasks.filter((t) => t.priority === p.name).length;
+                      return (
+                        <div key={p.name} className="p-gutter-md rounded bg-light-surface border border-border-subtle flex items-center justify-between">
+                          <div className="flex items-center gap-gutter-sm">
+                            <span className={`w-2 h-2 rounded-full ${p.dot}`} />
+                            <span className="font-label text-label-lg text-light-on-surface">{p.name}</span>
+                          </div>
+                          <span className="font-title text-title-md text-light-on-surface tabular-nums">{count}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="pt-gutter-md border-t border-border-subtle flex flex-wrap items-center gap-gutter-sm">
+                    {categories.map((c) => {
+                      const count = tasks.filter((t) => t.category === c).length;
+                      return (
+                        <span
+                          key={c}
+                          className="inline-flex items-center gap-gutter-xs px-gutter-sm py-1 rounded-sm bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface-subtle"
+                        >
+                          {c} <strong className="text-light-on-surface tabular-nums">{count}</strong>
+                        </span>
+                      );
+                    })}
+                  </div>
+                </article>
+              </section>
+
+              {/* D. Assigned by Admin Section */}
+              <section id="admin-assigned-section" aria-label="Assigned by Admin" className="flex flex-col gap-gutter-lg">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-sm">
+                  <div className="flex items-start sm:items-center gap-gutter-md">
+                    <div className="w-8 h-8 rounded bg-admin-tint flex items-center justify-center text-admin-indigo flex-shrink-0">
+                      <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                        admin_panel_settings
+                      </span>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-gutter-sm">
+                        <h2 className="font-headline text-headline-md text-light-on-surface whitespace-nowrap">Assigned by Admin</h2>
+                        <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-0.5 rounded-sm bg-admin-tint text-admin-text whitespace-nowrap">
+                          <span className="font-label text-label-sm tracking-wide">READ-ONLY</span>
+                        </span>
+                      </div>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle text-pretty">
+                        Tasks assigned by an administrator. Update status anytime; core details are locked.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => filterByNav("admin-only")}
+                    className="font-label text-label-lg text-admin-text hover:underline inline-flex items-center gap-gutter-xs flex-shrink-0 whitespace-nowrap"
+                  >
+                    <span>View all assigned tasks</span>
+                    <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                      arrow_forward
+                    </span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-gutter-lg items-stretch">
+                  {adminTasks.length === 0 ? (
+                    <div className="col-span-full bg-light-surface-card border border-border-subtle rounded-md p-gutter-xl text-center font-body text-body-md text-light-on-surface-subtle">
+                      No admin-assigned tasks right now.
+                    </div>
+                  ) : (
+                    adminTasks.map((task) => {
+                      const dispStatus = getDisplayStatus(task);
+                      const isDone = task.status === "Completed";
+                      return (
+                        <article
+                          key={task.id}
+                          onClick={() => openDrawer(task)}
+                          className={`h-full cursor-pointer ${
+                            isDone ? "bg-success-bg" : "bg-light-surface-card"
+                          } border border-border-subtle hover:border-admin-indigo rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md transition-colors duration-state-change ease-state-change`}
+                        >
+                          <div className="flex flex-col gap-gutter-sm">
+                            <div className="flex items-center justify-between gap-gutter-sm">
+                              <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-label-sm">
+                                <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                                  admin_panel_settings
+                                </span>
+                                ADMIN ASSIGNED
+                              </span>
+                              <span
+                                title="Read-only: Only the assigning administrator can edit task details"
+                                className="inline-flex items-center gap-gutter-xs text-light-on-surface-subtle"
+                              >
+                                <span className="material-symbols-outlined text-[16px] text-admin-indigo" aria-hidden="true">
+                                  lock
+                                </span>
+                              </span>
+                            </div>
+                            <h3 className={`font-title text-title-md ${isDone ? "line-through text-light-on-surface-subtle" : "text-light-on-surface"}`}>
+                              {task.title}
+                            </h3>
+                            <p className="font-body text-body-sm text-light-on-surface-subtle line-clamp-2">{task.description}</p>
+                          </div>
+
+                          <div className="flex flex-col gap-gutter-sm pt-gutter-md border-t border-border-subtle">
+                            <div className="flex items-center justify-between font-body text-body-sm text-light-on-surface-subtle">
+                              <span>By {task.assignedBy}</span>
+                              <span>{task.category}</span>
+                            </div>
+                            <div className="flex items-center justify-between gap-gutter-sm">
+                              <div className="flex items-center gap-gutter-sm">
+                                <span className="inline-flex items-center gap-1.5 font-label text-label-md text-light-on-surface">
+                                  <span className={`w-2 h-2 rounded-full ${getPriorityDotClass(task.priority)}`} />
+                                  {task.priority}
+                                </span>
+                                <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums">
+                                  {formatDueDate(task.dueDate)}
+                                </span>
+                              </div>
+                              {renderStatusBadge(dispStatus)}
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })
+                  )}
+                </div>
+              </section>
+
+              {/* E. My Tasks — Main Task List */}
+              <section id="my-tasks-section" aria-label="My Tasks" className="flex flex-col gap-gutter-lg">
+                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-gutter-md">
+                  <div>
+                    <h2 className="font-headline text-headline-md text-light-on-surface">My Tasks</h2>
+                    <p className="font-body text-body-sm text-light-on-surface-subtle">Everything you need to get done.</p>
+                  </div>
+
+                  {/* Quick Add Bar */}
+                  <form onSubmit={handleQuickAdd} className="flex items-center gap-gutter-sm w-full sm:w-auto">
+                    <input
+                      id="quick-add-input"
+                      type="text"
+                      placeholder="Quick add a task..."
+                      value={quickTitle}
+                      onChange={(e) => setQuickTitle(e.target.value)}
+                      className="flex-1 sm:w-64 min-w-0 px-gutter-md py-1.5 rounded bg-light-surface-card border border-border-subtle font-body text-body-sm text-light-on-surface placeholder:text-light-on-surface-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                    />
+                    <button
+                      type="submit"
+                      className="px-gutter-md py-1.5 rounded bg-light-surface-card border border-border-subtle font-label text-label-md text-light-on-surface hover:bg-light-surface-hover transition-colors duration-state-change ease-state-change whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                    >
+                      Quick Add
+                    </button>
+                  </form>
+                </div>
+
+                {/* Task List Toolbar */}
+                <div className="bg-light-surface-card border border-border-subtle rounded-md p-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
+                  <div className="flex flex-wrap items-center gap-gutter-sm flex-1 min-w-0">
+                    {/* Search */}
+                    <div className="relative w-full sm:w-52 min-w-0">
+                      <span
+                        className="material-symbols-outlined text-[16px] text-light-on-surface-subtle absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      >
+                        search
+                      </span>
+                      <input
+                        type="search"
+                        placeholder="Filter tasks..."
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        className="w-full pl-8 pr-3 py-1.5 rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface placeholder:text-light-on-surface-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                      />
+                    </div>
+
+                    {/* Status Filter */}
+                    <select
+                      value={statusFilter}
+                      onChange={(e) => setStatusFilter(e.target.value)}
+                      aria-label="Filter by status"
+                      className="min-w-0 max-w-full px-gutter-md py-1.5 rounded bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="Pending">Pending</option>
+                      <option value="In Progress">In Progress</option>
+                      <option value="Completed">Completed</option>
+                      <option value="Postponed">Postponed</option>
+                      <option value="Overdue">Overdue</option>
+                    </select>
+
+                    {/* Priority Filter */}
+                    <select
+                      value={priorityFilter}
+                      onChange={(e) => setPriorityFilter(e.target.value)}
+                      aria-label="Filter by priority"
+                      className="min-w-0 max-w-full px-gutter-md py-1.5 rounded bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                    >
+                      <option value="all">All Priorities</option>
+                      <option value="Urgent">Urgent</option>
+                      <option value="High">High</option>
+                      <option value="Medium">Medium</option>
+                      <option value="Low">Low</option>
+                    </select>
+
+                    {/* Category Filter */}
+                    <select
+                      value={categoryFilter}
+                      onChange={(e) => setCategoryFilter(e.target.value)}
+                      aria-label="Filter by category"
+                      className="min-w-0 max-w-full px-gutter-md py-1.5 rounded bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                    >
+                      <option value="all">All Categories</option>
+                      {categories.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+
+                    {/* Due Date Filter */}
+                    <select
+                      value={dueFilter}
+                      onChange={(e) => setDueFilter(e.target.value)}
+                      aria-label="Filter by due date"
+                      className="min-w-0 max-w-full px-gutter-md py-1.5 rounded bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                    >
+                      <option value="all">Any Due Date</option>
+                      <option value="overdue">Overdue</option>
+                      <option value="today">Due Today</option>
+                      <option value="week">This Week</option>
+                    </select>
+                  </div>
+
+                  <div className="flex items-center gap-gutter-sm">
+                    {/* Sort */}
+                    <select
+                      value={sortBy}
+                      onChange={(e) => setSortBy(e.target.value)}
+                      aria-label="Sort tasks"
+                      className="min-w-0 max-w-full px-gutter-md py-1.5 rounded bg-light-surface border border-border-subtle font-label text-label-md text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                    >
+                      <option value="smart">Sort: Priority & Due</option>
+                      <option value="due">Sort: Due Date</option>
+                      <option value="priority">Sort: Priority</option>
+                      <option value="created">Sort: Creation Date</option>
+                      <option value="alpha">Sort: Alphabetical</option>
+                    </select>
+
+                    {/* View Toggle */}
+                    <div className="inline-flex rounded border border-border-subtle bg-light-surface p-0.5" role="group" aria-label="View mode">
+                      <button
+                        type="button"
+                        onClick={() => setViewMode("list")}
+                        aria-label="List view"
+                        className={`px-2 py-1 rounded-sm ${
+                          viewMode === "list"
+                            ? "bg-light-surface-card text-light-on-surface border border-border-subtle"
+                            : "text-light-on-surface-subtle hover:text-light-on-surface"
+                        } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
+                      >
+                        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                          view_agenda
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setViewMode("grid")}
+                        aria-label="Grid view"
+                        className={`px-2 py-1 rounded-sm ${
+                          viewMode === "grid"
+                            ? "bg-light-surface-card text-light-on-surface border border-border-subtle"
+                            : "text-light-on-surface-subtle hover:text-light-on-surface"
+                        } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
+                      >
+                        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                          grid_view
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Task List / Grid Container */}
+                {filteredMyTasks.length === 0 ? (
+                  <div className="bg-light-surface-card border border-border-subtle rounded-md p-section text-center">
+                    <div className="max-w-sm mx-auto flex flex-col items-center gap-gutter-sm">
+                      <span className="material-symbols-outlined text-[32px] text-light-on-surface-subtle" aria-hidden="true">
+                        task
+                      </span>
+                      <h3 className="font-title text-title-md text-light-on-surface">No matching tasks</h3>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle">
+                        Try adjusting your filters or create a new task to get started.
+                      </p>
+                    </div>
+                  </div>
+                ) : viewMode === "grid" ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-gutter-lg">
+                    {filteredMyTasks.map((task) => {
+                      const dispStatus = getDisplayStatus(task);
+                      const isDone = task.status === "Completed";
+                      return (
+                        <article
+                          key={task.id}
+                          className={`${
+                            isDone ? "bg-success-bg" : "bg-light-surface-card"
+                          } border border-border-subtle hover:border-border-strong rounded-md p-gutter-xl flex flex-col justify-between gap-gutter-md transition-colors duration-state-change ease-state-change`}
+                        >
+                          <div className="flex items-start justify-between gap-gutter-sm">
+                            <button
+                              type="button"
+                              onClick={(e) => toggleTaskComplete(task.id, e)}
+                              aria-label="Toggle completion"
+                              className={`mt-0.5 w-5 h-5 rounded-full flex items-center justify-center flex-shrink-0 border ${
+                                isDone
+                                  ? "bg-success-dot border-success-dot text-on-primary"
+                                  : "border-border-strong hover:border-apple-blue"
+                              } transition-colors duration-state-change`}
+                            >
+                              {isDone && (
+                                <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                                  check
+                                </span>
+                              )}
+                            </button>
+                            <div onClick={() => openDrawer(task)} className="flex-1 min-w-0 cursor-pointer">
+                              <div className="flex items-center gap-gutter-sm flex-wrap">
+                                <h3
+                                  className={`font-title text-title-md ${
+                                    isDone ? "line-through text-light-on-surface-subtle" : "text-light-on-surface"
+                                  }`}
+                                >
+                                  {task.title}
+                                </h3>
+                                {task.isAdmin && (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-[10px] uppercase font-bold tracking-wider">
+                                    <span className="material-symbols-outlined text-[12px]">admin_panel_settings</span>
+                                    Admin
+                                  </span>
+                                )}
+                              </div>
+                              <p className="font-body text-body-sm text-light-on-surface-subtle mt-1 line-clamp-2">
+                                {task.description}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between gap-gutter-sm pt-gutter-sm border-t border-border-subtle">
+                            <div className="flex items-center gap-gutter-sm">
+                              <span className="font-label text-label-md text-light-on-surface-subtle">{task.category}</span>
+                              <span className={`w-1.5 h-1.5 rounded-full ${getPriorityDotClass(task.priority)}`} />
+                              <span className="font-label text-label-md text-light-on-surface-subtle tabular-nums">
+                                {formatDueDate(task.dueDate)}
+                              </span>
+                            </div>
+                            {renderStatusBadge(dispStatus)}
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="bg-light-surface-card border border-border-subtle rounded-md divide-y divide-border-subtle">
+                    {filteredMyTasks.map((task) => {
+                      const dispStatus = getDisplayStatus(task);
+                      const isDone = task.status === "Completed";
+                      return (
+                        <div
+                          key={task.id}
+                          className={`relative flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-md px-gutter-xl py-gutter-lg ${
+                            isDone ? "bg-success-bg" : "hover:bg-light-surface-hover"
+                          } transition-colors duration-state-change ease-state-change`}
+                        >
+                          <div className="flex items-start sm:items-center gap-gutter-md min-w-0 flex-1">
+                            <button
+                              type="button"
+                              onClick={(e) => toggleTaskComplete(task.id, e)}
+                              aria-label={`Mark ${task.title} as ${isDone ? "pending" : "completed"}`}
+                              className={`mt-0.5 sm:mt-0 w-5 h-5 rounded-full flex items-center justify-center flex-shrink-0 border ${
+                                isDone
+                                  ? "bg-success-dot border-success-dot text-on-primary"
+                                  : "border-border-strong bg-light-surface-card hover:border-apple-blue"
+                              } transition-colors duration-state-change`}
+                            >
+                              {isDone && (
+                                <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                                  check
+                                </span>
+                              )}
+                            </button>
+                            <div onClick={() => openDrawer(task)} className="flex flex-col min-w-0 flex-1 cursor-pointer">
+                              <div className="flex items-center gap-gutter-sm flex-wrap">
+                                <span
+                                  className={`font-title text-title-md ${
+                                    isDone ? "line-through text-light-on-surface-subtle" : "text-light-on-surface"
+                                  } truncate`}
+                                >
+                                  {task.title}
+                                </span>
+                                {task.isAdmin && (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-admin-tint text-admin-text font-label text-[10px] uppercase font-bold tracking-wider flex-shrink-0">
+                                    <span className="material-symbols-outlined text-[12px]">admin_panel_settings</span>
+                                    Admin
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-body text-body-sm text-light-on-surface-subtle truncate">
+                                {task.category} · {formatDueDate(task.dueDate)} ·{" "}
+                                <span className="inline-flex items-center gap-1">
+                                  <span className={`inline-block w-1.5 h-1.5 rounded-full ${getPriorityDotClass(task.priority)}`} />
+                                  {task.priority} Priority
+                                </span>
+                                {task.isAdmin && (
+                                  <span className="ml-1 text-admin-text font-medium">· Assigned by {task.assignedBy}</span>
+                                )}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between sm:justify-end gap-gutter-md flex-shrink-0 pl-8 sm:pl-0">
+                            {renderStatusBadge(dispStatus)}
+                            <div className="relative">
+                              <button
+                                type="button"
+                                aria-label={`Quick actions for ${task.title}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenMenuId(openMenuId === task.id ? null : task.id);
+                                }}
+                                className="inline-flex items-center justify-center w-8 h-8 rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-card transition-colors duration-state-change"
+                              >
+                                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                                  more_vert
+                                </span>
+                              </button>
+                              {openMenuId === task.id && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="absolute right-0 mt-1 w-48 bg-light-surface-card border border-border-subtle rounded-md py-1 z-30 shadow-lg animate-in fade-in duration-75"
+                                >
+                                  {isDone ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => setTaskStatus(task.id, "Pending")}
+                                      className="w-full text-left px-gutter-md py-1.5 font-body text-body-sm text-light-on-surface hover:bg-light-surface-hover"
+                                    >
+                                      Reopen Task
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setTaskStatus(task.id, "Completed")}
+                                      className="w-full text-left px-gutter-md py-1.5 font-body text-body-sm text-light-on-surface hover:bg-light-surface-hover"
+                                    >
+                                      Mark as Completed
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setTaskStatus(task.id, "In Progress")}
+                                    className="w-full text-left px-gutter-md py-1.5 font-body text-body-sm text-light-on-surface hover:bg-light-surface-hover"
+                                  >
+                                    Mark as In Progress
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => postponeTask(task.id)}
+                                    className="w-full text-left px-gutter-md py-1.5 font-body text-body-sm text-light-on-surface hover:bg-light-surface-hover"
+                                  >
+                                    Postpone (+3 Days)
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openDrawer(task)}
+                                    className="w-full text-left px-gutter-md py-1.5 font-body text-body-sm text-light-on-surface hover:bg-light-surface-hover"
+                                  >
+                                    Edit Task
+                                  </button>
+                                  <div className="my-1 border-t border-border-subtle" />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDeleteModalTaskId(task.id);
+                                      setOpenMenuId(null);
+                                    }}
+                                    className="w-full text-left px-gutter-md py-1.5 font-body text-body-sm text-error-text hover:bg-error-bg"
+                                  >
+                                    Delete Task
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </div>
+          </main>
         </div>
       </div>
-      <div className="w-full bg-warm-100 rounded-full h-2.5 overflow-hidden p-0.5 border border-warm-200/50">
-        <div
-          className={`${color} h-full rounded-full transition-all duration-500`}
-          style={{ width: `${pct}%` }}
-        />
+
+      {/* Right-Side Task Detail / Edit / Admin Read-Only Drawer */}
+      {activeDrawerTask && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-light-on-surface/20 backdrop-blur-xs">
+          <div className="w-full max-w-md bg-light-surface-card border-l border-border-subtle p-0 flex flex-col shadow-2xl h-screen animate-in slide-in-from-right duration-200">
+            <header className="flex items-center justify-between px-gutter-xl py-gutter-lg border-b border-border-subtle">
+              <div className="flex items-center gap-gutter-sm">
+                {activeDrawerTask.isAdmin && (
+                  <span className="material-symbols-outlined text-[18px] text-admin-indigo" aria-hidden="true">
+                    lock
+                  </span>
+                )}
+                <h2 className="font-title text-title-md text-light-on-surface">
+                  {activeDrawerTask.isAdmin ? "Admin-Assigned Task" : "Edit Task"}
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close drawer"
+                onClick={closeDrawer}
+                className="inline-flex items-center justify-center w-8 h-8 rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  close
+                </span>
+              </button>
+            </header>
+
+            <form onSubmit={saveDrawerChanges} className="flex-1 flex flex-col overflow-hidden">
+              <div className="flex-1 overflow-y-auto p-gutter-xl flex flex-col gap-gutter-lg">
+                {/* Admin Read-only Notice */}
+                {activeDrawerTask.isAdmin && (
+                  <div className="p-gutter-md rounded bg-admin-tint border border-border-subtle flex items-start gap-gutter-sm">
+                    <span className="material-symbols-outlined text-[18px] text-admin-indigo mt-0.5" aria-hidden="true">
+                      admin_panel_settings
+                    </span>
+                    <div>
+                      <p className="font-label text-label-md text-admin-text">
+                        Assigned by <span>{activeDrawerTask.assignedBy || "Marcus Chen"}</span>
+                      </p>
+                      <p className="font-body text-body-sm text-light-on-surface-subtle">
+                        Task details are read-only. You can update your status and progress notes below.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-col gap-gutter-xs">
+                  <label htmlFor="edit-title" className="font-label text-label-md text-light-on-surface">
+                    Task Title
+                  </label>
+                  <input
+                    id="edit-title"
+                    type="text"
+                    required
+                    disabled={activeDrawerTask.isAdmin}
+                    value={drawerForm.title}
+                    onChange={(e) => setDrawerForm({ ...drawerForm, title: e.target.value })}
+                    className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-md text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue disabled:opacity-60 disabled:cursor-not-allowed"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-gutter-xs">
+                  <label htmlFor="edit-desc" className="font-label text-label-md text-light-on-surface">
+                    Description
+                  </label>
+                  <textarea
+                    id="edit-desc"
+                    rows={3}
+                    disabled={activeDrawerTask.isAdmin}
+                    value={drawerForm.description}
+                    onChange={(e) => setDrawerForm({ ...drawerForm, description: e.target.value })}
+                    className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue disabled:opacity-60 disabled:cursor-not-allowed"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-gutter-md">
+                  <div className="flex flex-col gap-gutter-xs">
+                    <label htmlFor="edit-status" className="font-label text-label-md text-light-on-surface">
+                      Status
+                    </label>
+                    <select
+                      id="edit-status"
+                      value={drawerForm.status}
+                      onChange={(e) => setDrawerForm({ ...drawerForm, status: e.target.value })}
+                      className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                    >
+                      <option value="Pending">Pending</option>
+                      <option value="In Progress">In Progress</option>
+                      <option value="Completed">Completed</option>
+                      <option value="Postponed">Postponed</option>
+                    </select>
+                  </div>
+                  <div className="flex flex-col gap-gutter-xs">
+                    <label htmlFor="edit-priority" className="font-label text-label-md text-light-on-surface">
+                      Priority
+                    </label>
+                    <select
+                      id="edit-priority"
+                      disabled={activeDrawerTask.isAdmin}
+                      value={drawerForm.priority}
+                      onChange={(e) => setDrawerForm({ ...drawerForm, priority: e.target.value })}
+                      className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue disabled:opacity-60 disabled:cursor-not-allowed"
+                    >
+                      <option value="Low">Low</option>
+                      <option value="Medium">Medium</option>
+                      <option value="High">High</option>
+                      <option value="Urgent">Urgent</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-gutter-md">
+                  <div className="flex flex-col gap-gutter-xs">
+                    <label htmlFor="edit-category" className="font-label text-label-md text-light-on-surface">
+                      Category
+                    </label>
+                    <input
+                      id="edit-category"
+                      type="text"
+                      disabled={activeDrawerTask.isAdmin}
+                      value={drawerForm.category}
+                      onChange={(e) => setDrawerForm({ ...drawerForm, category: e.target.value })}
+                      className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-gutter-xs">
+                    <label htmlFor="edit-due" className="font-label text-label-md text-light-on-surface">
+                      Due Date
+                    </label>
+                    <input
+                      id="edit-due"
+                      type="date"
+                      disabled={activeDrawerTask.isAdmin}
+                      value={drawerForm.dueDate}
+                      onChange={(e) => setDrawerForm({ ...drawerForm, dueDate: e.target.value })}
+                      className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-gutter-xs">
+                  <label htmlFor="edit-notes" className="font-label text-label-md text-light-on-surface">
+                    Notes &amp; Progress Remarks
+                  </label>
+                  <textarea
+                    id="edit-notes"
+                    rows={2}
+                    placeholder="Add progress notes..."
+                    value={drawerForm.notes}
+                    onChange={(e) => setDrawerForm({ ...drawerForm, notes: e.target.value })}
+                    className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                  />
+                </div>
+
+                <div className="pt-gutter-md border-t border-border-subtle flex items-center justify-between text-light-on-surface-subtle font-body text-body-sm tabular-nums">
+                  <span>Created: {activeDrawerTask.createdAt}</span>
+                  <span>Modified: {activeDrawerTask.modifiedAt}</span>
+                </div>
+              </div>
+
+              <footer className="px-gutter-xl py-gutter-lg border-t border-border-subtle flex items-center justify-end gap-gutter-sm bg-light-surface-card">
+                <button
+                  type="button"
+                  onClick={closeDrawer}
+                  className="px-gutter-lg py-gutter-sm rounded bg-light-surface-card text-light-on-surface border border-border-subtle hover:bg-light-surface-hover font-label text-label-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary hover:bg-primary-text font-label text-label-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  Save Changes
+                </button>
+              </footer>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Create Task Modal */}
+      {createModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-light-on-surface/30 backdrop-blur-xs p-4">
+          <div className="rounded-md border border-border-subtle bg-light-surface-card p-0 w-full max-w-lg shadow-2xl animate-in zoom-in-95 duration-150">
+            <header className="flex items-center justify-between px-gutter-xl py-gutter-lg border-b border-border-subtle">
+              <h2 className="font-title text-title-md text-light-on-surface">Create New Task</h2>
+              <button
+                type="button"
+                aria-label="Close modal"
+                onClick={() => setCreateModalOpen(false)}
+                className="inline-flex items-center justify-center w-8 h-8 rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  close
+                </span>
+              </button>
+            </header>
+            <form onSubmit={handleCreateSubmit} className="p-gutter-xl flex flex-col gap-gutter-lg">
+              <div className="flex flex-col gap-gutter-xs">
+                <label htmlFor="new-title" className="font-label text-label-md text-light-on-surface">
+                  Task Title <span className="text-error-text">*</span>
+                </label>
+                <input
+                  id="new-title"
+                  type="text"
+                  required
+                  placeholder="e.g., Review Q4 design system tokens"
+                  value={createForm.title}
+                  onChange={(e) => setCreateForm({ ...createForm, title: e.target.value })}
+                  className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-md text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                />
+              </div>
+              <div className="flex flex-col gap-gutter-xs">
+                <label htmlFor="new-desc" className="font-label text-label-md text-light-on-surface">
+                  Description
+                </label>
+                <textarea
+                  id="new-desc"
+                  rows={2}
+                  placeholder="Optional context or deliverables..."
+                  value={createForm.description}
+                  onChange={(e) => setCreateForm({ ...createForm, description: e.target.value })}
+                  className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-gutter-md">
+                <div className="flex flex-col gap-gutter-xs">
+                  <label htmlFor="new-category" className="font-label text-label-md text-light-on-surface">
+                    Category
+                  </label>
+                  <input
+                    id="new-category"
+                    type="text"
+                    value={createForm.category}
+                    onChange={(e) => setCreateForm({ ...createForm, category: e.target.value })}
+                    placeholder="Or type custom category"
+                    className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                  />
+                </div>
+                <div className="flex flex-col gap-gutter-xs">
+                  <label htmlFor="new-priority" className="font-label text-label-md text-light-on-surface">
+                    Priority
+                  </label>
+                  <select
+                    id="new-priority"
+                    value={createForm.priority}
+                    onChange={(e) => setCreateForm({ ...createForm, priority: e.target.value })}
+                    className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                  >
+                    <option value="Medium">Medium</option>
+                    <option value="High">High</option>
+                    <option value="Urgent">Urgent</option>
+                    <option value="Low">Low</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-gutter-md">
+                <div className="flex flex-col gap-gutter-xs">
+                  <label htmlFor="new-due" className="font-label text-label-md text-light-on-surface">
+                    Due Date
+                  </label>
+                  <input
+                    id="new-due"
+                    type="date"
+                    value={createForm.dueDate}
+                    onChange={(e) => setCreateForm({ ...createForm, dueDate: e.target.value })}
+                    className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                  />
+                </div>
+                <div className="flex flex-col gap-gutter-xs">
+                  <label htmlFor="new-status" className="font-label text-label-md text-light-on-surface">
+                    Initial Status
+                  </label>
+                  <select
+                    id="new-status"
+                    value={createForm.status}
+                    onChange={(e) => setCreateForm({ ...createForm, status: e.target.value })}
+                    className="w-full px-gutter-md py-gutter-sm rounded bg-light-surface border border-border-subtle font-body text-body-sm text-light-on-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus:border-apple-blue"
+                  >
+                    <option value="Pending">Pending</option>
+                    <option value="In Progress">In Progress</option>
+                  </select>
+                </div>
+              </div>
+              <footer className="pt-gutter-md border-t border-border-subtle flex items-center justify-end gap-gutter-sm">
+                <button
+                  type="button"
+                  onClick={() => setCreateModalOpen(false)}
+                  className="px-gutter-lg py-gutter-sm rounded bg-light-surface-card text-light-on-surface border border-border-subtle hover:bg-light-surface-hover font-label text-label-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary hover:bg-primary-text font-label text-label-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  Create Task
+                </button>
+              </footer>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteModalTaskId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-light-on-surface/30 backdrop-blur-xs p-4">
+          <div className="rounded-md border border-border-subtle bg-light-surface-card p-gutter-xl w-full max-w-sm shadow-2xl animate-in zoom-in-95 duration-150">
+            <h2 className="font-title text-title-md text-light-on-surface mb-gutter-xs">Delete Task?</h2>
+            <p className="font-body text-body-sm text-light-on-surface-subtle mb-gutter-lg">
+              This action cannot be undone. The task will be permanently removed from your list.
+            </p>
+            <div className="flex items-center justify-end gap-gutter-sm">
+              <button
+                type="button"
+                onClick={() => setDeleteModalTaskId(null)}
+                className="px-gutter-lg py-gutter-sm rounded bg-light-surface-card text-light-on-surface border border-border-subtle hover:bg-light-surface-hover font-label text-label-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteTask}
+                className="px-gutter-lg py-gutter-sm rounded bg-error-bg text-error-text hover:bg-border-subtle font-label text-label-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                Delete Task
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Toast Notification */}
+      <div
+        id="toast"
+        role="status"
+        aria-live="polite"
+        className={`fixed bottom-6 right-6 z-50 ${
+          toastVisible ? "flex" : "hidden"
+        } items-center gap-gutter-sm px-gutter-lg py-gutter-md rounded-md bg-light-on-surface text-on-primary shadow-lg font-label text-label-md transition-all duration-200`}
+      >
+        <span className="material-symbols-outlined text-[18px] text-success-dot" aria-hidden="true">
+          check_circle
+        </span>
+        <span id="toast-msg">{toastMessage}</span>
       </div>
     </div>
   );

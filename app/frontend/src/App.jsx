@@ -22,12 +22,10 @@ export default function App() {
 
           {/* Protected Application Routes */}
           <Route element={<ProtectedRoute />}>
-            <Route element={<Layout />}>
-              <Route path="/dashboard" element={<Dashboard />} />
-              <Route path="/tasks" element={<Tasks />} />
-              <Route element={<AdminRoute />}>
-                <Route path="/users" element={<Users />} />
-              </Route>
+            <Route path="/dashboard" element={<Dashboard />} />
+            <Route path="/tasks" element={<Navigate to="/dashboard" replace />} />
+            <Route element={<AdminRoute />}>
+              <Route path="/users" element={<Users />} />
             </Route>
           </Route>
 
