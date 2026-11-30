@@ -1,0 +1,61 @@
+version: "3.8"
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: taskmanager-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    networks:
+      - taskmanager-network
+
+  loki:
+    image: grafana/loki:2.9.8
+    container_name: taskmanager-loki
+    restart: unless-stopped
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./docker/loki-config.yaml:/etc/loki/local-config.yaml:ro
+    command: -config.file=/etc/loki/local-config.yaml
+    networks:
+      - taskmanager-network
+
+  promtail:
+    image: grafana/promtail:2.9.8
+    container_name: taskmanager-promtail
+    restart: unless-stopped
+    volumes:
+      - ./docker/promtail-config.yaml:/etc/promtail/config.yml:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    command: -config.file=/etc/promtail/config.yml
+    networks:
+      - taskmanager-network
+
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: taskmanager-grafana
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./grafana/configmap-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
+      - ./dashboards:/var/lib/grafana/dashboards:ro
+      - ./grafana/configmap-dashboards.yaml:/etc/grafana/provisioning/dashboards/dashboards.yaml:ro
+    depends_on:
+      - prometheus
+      - loki
+    networks:
+      - taskmanager-network
+
+networks:
+  taskmanager-network:
+    name: taskmanager-network
+    external: true

@@ -1,0 +1,56 @@
+# ==============================================================================
+# Render Blueprint Specification (render.yaml)
+# Task Management System — Production Deployment
+# ==============================================================================
+services:
+  # ── 1. Backend API Service ──────────────────────────────────────────────────
+  - type: web
+    name: task-manager-backend
+    runtime: node
+    plan: free
+    region: oregon
+    rootDir: app/backend
+    buildCommand: npm install
+    startCommand: node src/index.js
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+      - key: DATABASE_URL
+        sync: false # Set in Render Dashboard from Supabase/PostgreSQL connection string
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CORS_ORIGIN
+        value: "*"
+      - key: LOG_LEVEL
+        value: info
+      - key: ADMIN_EMAIL
+        value: admin@example.com
+      - key: ADMIN_PASSWORD
+        value: changeme
+      - key: ADMIN_NAME
+        value: Admin
+
+  # ── 2. Frontend React Client (Static Site) ──────────────────────────────────
+  - type: web
+    name: task-manager-frontend
+    runtime: static
+    plan: free
+    region: oregon
+    rootDir: app/frontend
+    buildCommand: npm install && npm run build
+    staticPublishPath: dist
+    autoDeploy: true
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: VITE_API_URL
+        fromService:
+          type: web
+          name: task-manager-backend
+          property: host

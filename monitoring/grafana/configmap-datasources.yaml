@@ -18,3 +18,11 @@ data:
         editable: true
         jsonData:
           timeInterval: 15s
+      - name: Loki
+        type: loki
+        access: proxy
+        url: http://loki-service.logging.svc.cluster.local:3100
+        isDefault: false
+        editable: true
+        jsonData:
+          maxLines: 1000
