@@ -377,7 +377,7 @@ export default function Landing() {
             <span className="w-2 h-2 rounded-full bg-emerald-500" />
             <span className="font-medium text-navy-700">TaskManager System Online</span>
             <span>•</span>
-            <span>Sem 4 Capstone</span>
+            <span>Sem 7 Capstone</span>
           </div>
           <p>© {new Date().getFullYear()} TaskManager. Warm Minimalism Navy & Coral Edition.</p>
         </div>
